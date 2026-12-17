@@ -93,6 +93,7 @@ static void _select_all(FmFolderView* fv);
 static void _unselect_all(FmFolderView* fv);
 
 static FmDesktopItem* hit_test(FmDesktop* self, GtkTreeIter *it, int x, int y);
+static void desktop_search_dialog_hide(GtkWidget *search_dialog, FmDesktop *desktop);
 
 static void fm_desktop_view_init(FmFolderViewInterface* iface);
 
@@ -359,7 +360,8 @@ static inline void unload_items(FmDesktop* desktop)
     desktop->focus = NULL;
     desktop->drop_hilight = NULL;
     desktop->hover_item = NULL;
-    g_object_set(G_OBJECT(desktop), "tooltip-text", NULL, NULL);
+    if (gtk_widget_get_realized(GTK_WIDGET(desktop)))
+        gtk_widget_trigger_tooltip_query(GTK_WIDGET(desktop));
 }
 
 static inline void reload_items(FmDesktop *desktop)
@@ -1908,11 +1910,6 @@ static void paint_item(FmDesktop* self, FmDesktopItem* item, cairo_t* cr, GdkRec
 #endif
                         item->text_rect.x, item->text_rect.y, item->text_rect.width, item->text_rect.height);
 
-    if(item == self->hover_item) /* hovered */
-        g_object_set(G_OBJECT(self), "tooltip-text", fm_file_info_get_disp_name(item->fi), NULL);
-    else
-        g_object_set(G_OBJECT(self), "tooltip-text", NULL, NULL);
-
     /* draw the icon */
     g_object_set(self->icon_render, "pixbuf", icon, "info", item->fi, NULL);
 #if GTK_CHECK_VERSION(3, 0, 0)
@@ -2602,7 +2599,8 @@ static void on_row_deleting(FmFolderModel* model, GtkTreePath* tp,
     {
         desktop->hover_item = NULL;
         /* bug #3615015: after deleting the item tooltip stuck on the desktop */
-        g_object_set(G_OBJECT(desktop), "tooltip-text", NULL, NULL);
+        if (gtk_widget_get_realized(GTK_WIDGET(desktop)))
+            gtk_widget_trigger_tooltip_query(GTK_WIDGET(desktop));
     }
     fm_desktop_accessible_item_deleted(desktop, data);
     desktop_item_free(data);
@@ -3837,12 +3835,70 @@ static void _stop_rubberbanding(FmDesktop *self, gint x, gint y)
     gtk_grab_remove(GTK_WIDGET(self));
 }
 
+static void _clear_hover_item(FmDesktop* self)
+{
+    GtkWidget* w = GTK_WIDGET(self);
+    if (self->single_click_timeout_handler != 0)
+    {
+        g_source_remove(self->single_click_timeout_handler);
+        self->single_click_timeout_handler = 0;
+    }
+    if (self->hover_item)
+    {
+        FmDesktopItem* old_hover = self->hover_item;
+        self->hover_item = NULL;
+        if (gtk_widget_get_realized(w))
+        {
+            GdkWindow* gw = gtk_widget_get_window(w);
+            redraw_item(self, old_hover);
+            if (fm_config->single_click && gw)
+                gdk_window_set_cursor(gw, NULL);
+            gtk_widget_trigger_tooltip_query(w);
+        }
+    }
+}
+
+static void _release_override_focus(FmDesktop* self, guint32 timestamp)
+{
+    GdkWindow* gw;
+    GdkWindow* root;
+    GdkScreen* screen;
+    Display* dpy;
+    Window focused = None;
+    int revert_to = RevertToNone;
+
+    if (!self->override_redirect || !gtk_widget_get_realized(GTK_WIDGET(self)))
+        return;
+    gw = gtk_widget_get_window(GTK_WIDGET(self));
+    screen = gtk_widget_get_screen(GTK_WIDGET(self));
+    root = screen ? gdk_screen_get_root_window(screen) : NULL;
+    if (!gw || !root
+#if GTK_CHECK_VERSION(3, 0, 0)
+        || !GDK_IS_X11_WINDOW(gw)
+#endif
+       )
+        return;
+    dpy = GDK_WINDOW_XDISPLAY(gw);
+    gdk_error_trap_push();
+    XGetInputFocus(dpy, &focused, &revert_to);
+    if (focused == GDK_WINDOW_XID(gw))
+        XSetInputFocus(dpy, GDK_WINDOW_XID(root), RevertToPointerRoot,
+                       timestamp != GDK_CURRENT_TIME ? (Time)timestamp : CurrentTime);
+    gdk_error_trap_pop_ignored();
+}
+
 static gboolean on_button_press(GtkWidget* w, GdkEventButton* evt)
 {
     FmDesktop* self = (FmDesktop*)w;
     FmDesktopItem *item = NULL, *clicked_item = NULL;
     GtkTreeIter it;
     FmFolderViewClickType clicked = FM_FV_CLICK_NONE;
+
+    if (self->search_window && gtk_widget_get_visible(self->search_window))
+        desktop_search_dialog_hide(self->search_window, self);
+
+    if (gtk_widget_get_realized(w))
+        gtk_widget_trigger_tooltip_query(w);
 
     clicked_item = hit_test(FM_DESKTOP(w), &it, (int)evt->x, (int)evt->y);
 
@@ -3960,7 +4016,7 @@ static gboolean on_button_press(GtkWidget* w, GdkEventButton* evt)
         if(tp)
             gtk_tree_path_free(tp);
         /* SF bug #929: after click the tooltip is still set to the item name */
-        self->hover_item = NULL;
+        _clear_hover_item(self);
     }
     /* forward the event to root window */
     else if(evt->button != 1 && evt->button == self->button_pressed)
@@ -3969,7 +4025,32 @@ static gboolean on_button_press(GtkWidget* w, GdkEventButton* evt)
         forward_event_to_rootwin(gtk_widget_get_screen(w), (GdkEvent*)evt);
     }
 
-    if(! gtk_widget_has_focus(w))
+    if (self->override_redirect)
+    {
+        if (clicked_item && evt->button == 1 && clicked == FM_FV_CLICK_NONE)
+        {
+            GdkWindow* gw = gtk_widget_get_window(w);
+            if (!gtk_widget_has_focus(w))
+            {
+                gtk_widget_grab_focus(w);
+                if (gw
+#if GTK_CHECK_VERSION(3, 0, 0)
+                    && GDK_IS_X11_WINDOW(gw)
+#endif
+                   )
+                {
+                    gdk_error_trap_push();
+                    XSetInputFocus(GDK_WINDOW_XDISPLAY(gw), GDK_WINDOW_XID(gw),
+                                   RevertToPointerRoot,
+                                   evt->time != GDK_CURRENT_TIME ? (Time)evt->time : CurrentTime);
+                    gdk_error_trap_pop_ignored();
+                }
+            }
+        }
+        else if (!clicked_item)
+            _release_override_focus(self, evt->time);
+    }
+    else if(! gtk_widget_has_focus(w))
     {
         /* g_debug("we don't have the focus, grab it!"); */
         gtk_widget_grab_focus(w);
@@ -4099,6 +4180,8 @@ static gboolean on_motion_notify(GtkWidget* w, GdkEventMotion* evt)
                 {
                     gdk_window_set_cursor(window, NULL);
                 }
+                if (gtk_widget_get_realized(w))
+                    gtk_widget_trigger_tooltip_query(w);
             }
         }
         else
@@ -4114,6 +4197,8 @@ static gboolean on_motion_notify(GtkWidget* w, GdkEventMotion* evt)
                     redraw_item(self, hover_item);
                 if(item)
                     redraw_item(self, item);
+                if (gtk_widget_get_realized(w))
+                    gtk_widget_trigger_tooltip_query(w);
             }
         }
         return TRUE;
@@ -4132,14 +4217,65 @@ static gboolean on_motion_notify(GtkWidget* w, GdkEventMotion* evt)
     return TRUE;
 }
 
+static gboolean on_query_tooltip(GtkWidget* w, gint x, gint y,
+                                 gboolean keyboard_mode, GtkTooltip* tooltip)
+{
+    FmDesktop* self = (FmDesktop*)w;
+    FmDesktopItem* item = NULL;
+    GtkTreeIter it;
+    GdkRectangle area;
+    const char* name;
+    gboolean ellipsized;
+
+    if (!self->pl || !self->model)
+        return FALSE;
+
+    if (keyboard_mode)
+    {
+        if (!gtk_widget_has_focus(w))
+            return FALSE;
+        item = self->focus;
+    }
+    else
+    {
+        if (self->dragging || self->rubber_bending || self->button_pressed ||
+            !self->hover_item)
+            return FALSE;
+        item = hit_test(self, &it, x, y);
+        if (!item || item != self->hover_item)
+            return FALSE;
+    }
+
+    if (!item || !item->fi)
+        return FALSE;
+
+    name = fm_file_info_get_disp_name(item->fi);
+    if (!name || !*name)
+        return FALSE;
+
+    /* Show tooltip only when the label is actually ellipsized. */
+    pango_layout_set_text(self->pl, NULL, 0);
+    pango_layout_set_width(self->pl, self->pango_text_w);
+    pango_layout_set_height(self->pl, self->pango_text_h);
+    pango_layout_set_text(self->pl, name, -1);
+    ellipsized = pango_layout_is_ellipsized(self->pl);
+    pango_layout_set_text(self->pl, NULL, 0);
+    if (!ellipsized)
+        return FALSE;
+
+    get_item_rect(item, &area);
+    gtk_tooltip_set_text(tooltip, name);
+    gtk_tooltip_set_tip_area(tooltip, &area);
+    return TRUE;
+}
+
 static gboolean on_leave_notify(GtkWidget* w, GdkEventCrossing *evt)
 {
     FmDesktop* self = (FmDesktop*)w;
-    if(self->single_click_timeout_handler)
-    {
-        g_source_remove(self->single_click_timeout_handler);
-        self->single_click_timeout_handler = 0;
-    }
+    _clear_hover_item(self);
+    if (self->override_redirect && evt->mode == GDK_CROSSING_NORMAL &&
+        !(self->search_window && gtk_widget_get_visible(self->search_window)))
+        _release_override_focus(self, evt->time);
     return TRUE;
 }
 
@@ -4698,6 +4834,21 @@ static gboolean on_key_press(GtkWidget* w, GdkEventKey* evt)
     if (GTK_WIDGET_CLASS(fm_desktop_parent_class)->key_press_event(w, evt))
         return TRUE;
 
+    /* In override_redirect mode (e.g. dwm) only allow explicit Ctrl+F search;
+     * elsewhere skip modifiers, modifier combos, and non-printable keys so
+     * stray keystrokes never pop up the modal search box. */
+    if (desktop->override_redirect ||
+        evt->is_modifier ||
+        desktop->dragging || desktop->rubber_bending || desktop->button_pressed ||
+        (evt->state & (GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_MOD4_MASK |
+                       GDK_SUPER_MASK | GDK_HYPER_MASK | GDK_META_MASK)))
+        return FALSE;
+    {
+        gunichar uc = gdk_keyval_to_unicode(evt->keyval);
+        if (!uc || !g_unichar_isgraph(uc))
+            return FALSE;
+    }
+
     /* well, let try interactive search now */
     desktop_search_ensure_window(desktop);
 
@@ -4892,6 +5043,9 @@ static gboolean on_focus_in(GtkWidget* w, GdkEventFocus* evt)
 static gboolean on_focus_out(GtkWidget* w, GdkEventFocus* evt)
 {
     FmDesktop* self = (FmDesktop*) w;
+    _clear_hover_item(self);
+    if (self->search_window && gtk_widget_get_visible(self->search_window))
+        desktop_search_dialog_hide(self->search_window, self);
     if(self->focus)
     {
 #if !GTK_CHECK_VERSION(2, 22, 0)
@@ -5169,6 +5323,7 @@ static void on_drag_begin (GtkWidget *widget, GdkDragContext *drag_context)
     gint x, y, icon_x, icon_y;
     GdkPixbuf *pix = _create_drag_icon(desktop, &x, &y);
 
+    _clear_hover_item(desktop);
     desktop->dragging = TRUE;
 
     /* set drag cursor to selected items */
@@ -5507,10 +5662,12 @@ static GObject* fm_desktop_constructor(GType type, guint n_construct_properties,
     pcmanfm_enable_rgba_visual(GTK_WIDGET(self));
 #endif
     gtk_widget_set_app_paintable((GtkWidget*)self, TRUE);
+    gtk_widget_set_has_tooltip((GtkWidget*)self, TRUE);
     gtk_window_set_type_hint(GTK_WINDOW(self), GDK_WINDOW_TYPE_HINT_DESKTOP);
     g_signal_connect_after(self, "map", G_CALLBACK(on_desktop_map), NULL);
     gtk_widget_add_events((GtkWidget*)self,
                         GDK_POINTER_MOTION_MASK |
+                        GDK_LEAVE_NOTIFY_MASK |
                         GDK_BUTTON_PRESS_MASK |
                         GDK_BUTTON_RELEASE_MASK |
                         GDK_KEY_PRESS_MASK|
@@ -5624,6 +5781,7 @@ static void fm_desktop_class_init(FmDesktopClass *klass)
     widget_class->button_release_event = on_button_release;
     widget_class->motion_notify_event = on_motion_notify;
     widget_class->leave_notify_event = on_leave_notify;
+    widget_class->query_tooltip = on_query_tooltip;
     widget_class->key_press_event = on_key_press;
     /* widget_class->style_set = on_style_set; */
     widget_class->direction_changed = on_direction_changed;
