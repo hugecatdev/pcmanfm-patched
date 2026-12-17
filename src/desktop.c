@@ -5130,25 +5130,61 @@ static void on_drag_leave (GtkWidget *dest_widget,
     }
 }
 
+static void _apply_desktop_item_move(FmDesktop* desktop, int x, int y)
+{
+    GList *items, *l;
+    int offset_x, offset_y;
+
+    items = get_selected_items(desktop, NULL);
+    offset_x = x - desktop->drag_start_x;
+    offset_y = y - desktop->drag_start_y;
+    for(l = items; l; l = l->next)
+    {
+        FmDesktopItem* item = (FmDesktopItem*)l->data;
+        move_item(desktop, item, item->area.x + offset_x, item->area.y + offset_y, FALSE);
+    }
+    g_list_free(items);
+
+    desktop->dragging = FALSE;
+    desktop->button_pressed = 0;
+
+    /* save position of desktop icons on next idle */
+    queue_config_save(desktop);
+
+    queue_layout_items(desktop);
+    gtk_widget_queue_draw(GTK_WIDGET(desktop));
+}
+
 static gboolean on_drag_drop (GtkWidget *dest_widget,
                               GdkDragContext *drag_context,
-                              gint x, gint y, guint time)
+                              gint x, gint y, guint time,
+                              gpointer user_data)
 {
     FmDesktop* desktop = FM_DESKTOP(dest_widget);
     FmDesktopItem* item;
     GtkTreeIter it;
+    (void)user_data;
 
     /* check if we're dropping on an item */
     item = hit_test(desktop, &it, x, y);
 
-    /* handle moving desktop items */
+    /* handle moving desktop items before FmDndDest runs (it calls
+     * gtk_drag_finish(FALSE) whenever dest_file is NULL). */
     if(!item)
     {
         if(fm_drag_context_has_target(drag_context, desktop_atom)
            && (gdk_drag_context_get_actions(drag_context) & GDK_ACTION_MOVE))
         {
-            /* desktop item is being dragged */
-            gtk_drag_get_data(dest_widget, drag_context, desktop_atom, time);
+            if (gtk_drag_get_source_widget(drag_context) == dest_widget ||
+                desktop->dragging)
+            {
+                /* Move directly without X11 SelectionRequest round-trip. */
+                _apply_desktop_item_move(desktop, x, y);
+                gtk_drag_finish(drag_context, TRUE, FALSE, time);
+            }
+            else
+                gtk_drag_get_data(dest_widget, drag_context, desktop_atom, time);
+            g_signal_stop_emission_by_name(dest_widget, "drag-drop");
             return TRUE;
         }
     }
@@ -5161,28 +5197,11 @@ static void on_drag_data_received (GtkWidget *dest_widget,
                                    guint info, guint time)
 {
     FmDesktop* desktop = FM_DESKTOP(dest_widget);
-    GList *items, *l;
-    int offset_x, offset_y;
 
     if(info != FM_DND_DEST_DESKTOP_ITEM)
         return;
 
-    /* desktop items are being dragged */
-    items = get_selected_items(desktop, NULL);
-    offset_x = x - desktop->drag_start_x;
-    offset_y = y - desktop->drag_start_y;
-    for(l = items; l; l=l->next)
-    {
-        FmDesktopItem* item = (FmDesktopItem*)l->data;
-        move_item(desktop, item, item->area.x + offset_x, item->area.y + offset_y, FALSE);
-    }
-    g_list_free(items);
-
-    /* save position of desktop icons on next idle */
-    queue_config_save(desktop);
-
-    queue_layout_items(desktop);
-
+    _apply_desktop_item_move(desktop, x, y);
     gtk_drag_finish(drag_context, TRUE, FALSE, time);
 }
 
@@ -5314,6 +5333,26 @@ static GdkPixbuf *_create_drag_icon(FmDesktop *desktop, gint *x, gint *y)
     *x = area.x;
     *y = area.y;
     return pixbuf;
+}
+
+static void on_drag_end (GtkWidget *widget, GdkDragContext *drag_context)
+{
+    FmDesktop *desktop = FM_DESKTOP(widget);
+    (void)drag_context;
+
+    desktop->button_pressed = 0;
+    if (desktop->drop_hilight)
+    {
+        FmDesktopItem *old_drop = desktop->drop_hilight;
+        desktop->drop_hilight = NULL;
+        redraw_item(desktop, old_drop);
+    }
+    if (desktop->dragging)
+    {
+        desktop->dragging = FALSE;
+        queue_layout_items(desktop);
+        gtk_widget_queue_draw(widget);
+    }
 }
 
 static void on_drag_begin (GtkWidget *widget, GdkDragContext *drag_context)
@@ -5715,6 +5754,9 @@ static GObject* fm_desktop_constructor(GType type, guint n_construct_properties,
     fm_dnd_src_add_targets((GtkWidget*)self, dnd_targets, G_N_ELEMENTS(dnd_targets));
     g_signal_connect(self->dnd_src, "data-get", G_CALLBACK(on_dnd_src_data_get), self);
 
+    /* Connect before FmDndDest so desktop-item drops finish before its handler
+     * aborts the drag on dest_file == NULL. */
+    g_signal_connect(self, "drag-drop", G_CALLBACK(on_drag_drop), NULL);
     self->dnd_dest = fm_dnd_dest_new_with_handlers((GtkWidget*)self);
     fm_dnd_dest_add_targets((GtkWidget*)self, dnd_targets, G_N_ELEMENTS(dnd_targets));
 
@@ -5793,9 +5835,9 @@ static void fm_desktop_class_init(FmDesktopClass *klass)
     widget_class->get_accessible = fm_desktop_get_accessible;
 
     widget_class->drag_motion = on_drag_motion;
-    widget_class->drag_drop = on_drag_drop;
     widget_class->drag_data_received = on_drag_data_received;
     widget_class->drag_leave = on_drag_leave;
+    widget_class->drag_end = on_drag_end;
 #if FM_CHECK_VERSION(1, 2, 1)
     widget_class->drag_begin = on_drag_begin;
 #endif
