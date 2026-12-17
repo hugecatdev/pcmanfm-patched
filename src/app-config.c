@@ -20,6 +20,10 @@
  *      MA 02110-1301, USA.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #ifdef HAVE_CONFIG_H
 #include <config.h>
 #endif
@@ -27,9 +31,16 @@
 #include "app-config.h"
 
 #include <libfm/fm-gtk.h>
+#include <glib/gstdio.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 #include "tab-page.h"
 
@@ -477,10 +488,173 @@ static void _free_archoice(gpointer data)
     g_slice_free(FmAutorunChoice, choice);
 }
 
+static gboolean _config_file_is_valid(const char *path,
+                                      const char *group1, const char *group2,
+                                      char **out_data, gsize *out_len)
+{
+    char *data = NULL;
+    gsize len = 0;
+    GKeyFile *kf;
+    gboolean valid = FALSE;
+
+    if (!g_file_get_contents(path, &data, &len, NULL) || len == 0)
+    {
+        g_free(data);
+        return FALSE;
+    }
+
+    kf = g_key_file_new();
+    if (g_key_file_load_from_data(kf, data, len, G_KEY_FILE_NONE, NULL) &&
+        ((!group1 && !group2) ||
+         (group1 && g_key_file_has_group(kf, group1)) ||
+         (group2 && g_key_file_has_group(kf, group2))))
+    {
+        valid = TRUE;
+    }
+    g_key_file_free(kf);
+
+    if (valid && out_data && out_len)
+    {
+        *out_data = data;
+        *out_len = len;
+    }
+    else
+        g_free(data);
+
+    return valid;
+}
+
+static char *_resolve_config_target(const char *path)
+{
+    if (g_file_test(path, G_FILE_TEST_IS_SYMLINK))
+    {
+        char *resolved = realpath(path, NULL);
+        if (resolved)
+        {
+            char *dup = g_strdup(resolved);
+            free(resolved);
+            return dup;
+        }
+    }
+    return g_strdup(path);
+}
+
+static gboolean _write_config_atomic_if_changed(const char *path,
+                                                const char *data, gsize len,
+                                                gboolean keep_backup)
+{
+    char *target;
+    char *bak_path;
+    char *old_data = NULL;
+    gsize old_len = 0;
+    char *dir;
+    GError *err = NULL;
+
+    target = _resolve_config_target(path);
+    bak_path = g_strconcat(target, ".bak", NULL);
+
+    if (g_file_get_contents(target, &old_data, &old_len, NULL))
+    {
+        gboolean same = (old_len == len && memcmp(old_data, data, len) == 0);
+        g_free(old_data);
+        if (same)
+        {
+            if (keep_backup && !g_file_test(bak_path, G_FILE_TEST_EXISTS))
+                g_file_set_contents(bak_path, data, len, NULL);
+            g_free(bak_path);
+            g_free(target);
+            return TRUE;
+        }
+    }
+
+    dir = g_path_get_dirname(target);
+    if (g_mkdir_with_parents(dir, 0700) == -1)
+    {
+        g_warning("pcmanfm: cannot create config dir %s: %s", dir, g_strerror(errno));
+        g_free(dir);
+        g_free(bak_path);
+        g_free(target);
+        return FALSE;
+    }
+    g_free(dir);
+
+    if (!g_file_set_contents(target, data, len, &err))
+    {
+        g_warning("pcmanfm: failed to atomically save %s: %s",
+                  target, err ? err->message : "unknown error");
+        g_clear_error(&err);
+        g_free(bak_path);
+        g_free(target);
+        return FALSE;
+    }
+
+    if (keep_backup)
+        g_file_set_contents(bak_path, data, len, NULL);
+
+    g_free(bak_path);
+    g_free(target);
+    return TRUE;
+}
+
+static GKeyFile *_prepare_config_with_backup(const char *path,
+                                             const char *group1,
+                                             const char *group2)
+{
+    char *target = _resolve_config_target(path);
+    char *bak_path = g_strconcat(target, ".bak", NULL);
+    char *data = NULL;
+    gsize len = 0;
+    GKeyFile *fallback_kf = NULL;
+
+    if (_config_file_is_valid(target, group1, group2, &data, &len))
+    {
+        char *old_bak = NULL;
+        gsize old_bak_len = 0;
+        gboolean bak_same = (g_file_get_contents(bak_path, &old_bak, &old_bak_len, NULL) &&
+                             old_bak_len == len && memcmp(old_bak, data, len) == 0);
+        g_free(old_bak);
+        if (!bak_same)
+            g_file_set_contents(bak_path, data, len, NULL);
+        g_free(data);
+    }
+    else if (_config_file_is_valid(bak_path, group1, group2, &data, &len))
+    {
+        g_warning("pcmanfm: %s is missing, empty or corrupted; restoring from %s",
+                  target, bak_path);
+        if (!g_file_set_contents(target, data, len, NULL))
+        {
+            fallback_kf = g_key_file_new();
+            if (!g_key_file_load_from_data(fallback_kf, data, len, G_KEY_FILE_NONE, NULL))
+            {
+                g_key_file_free(fallback_kf);
+                fallback_kf = NULL;
+            }
+        }
+        g_free(data);
+    }
+
+    g_free(bak_path);
+    g_free(target);
+    return fallback_kf;
+}
+
 static void fm_app_config_init(FmAppConfig *cfg)
 {
+    char *libfm_path;
+    GKeyFile *fallback_kf;
+
+    /* recover libfm.conf from backup if previously truncated on ENOSPC */
+    libfm_path = g_build_filename(g_get_user_config_dir(), "libfm", "libfm.conf", NULL);
+    fallback_kf = _prepare_config_with_backup(libfm_path, "config", "ui");
+    g_free(libfm_path);
+
     /* load libfm config file */
     fm_config_load_from_file((FmConfig*)cfg, NULL);
+    if (fallback_kf)
+    {
+        fm_config_load_from_key_file((FmConfig*)cfg, fallback_kf);
+        g_key_file_free(fallback_kf);
+    }
 
     cfg->bm_open_method = FM_OPEN_IN_CURRENT_TAB;
 
@@ -840,9 +1014,17 @@ void fm_app_config_load_from_profile(FmAppConfig* cfg, const char* name)
     }
     else
     {
+        GKeyFile *fallback_kf;
+
         g_free(path);
         path = g_build_filename(g_get_user_config_dir(), "pcmanfm", name, "pcmanfm.conf", NULL);
-        if(g_key_file_load_from_file(kf, path, 0, NULL))
+        fallback_kf = _prepare_config_with_backup(path, "ui", "config");
+        if (fallback_kf)
+        {
+            fm_app_config_load_from_key_file(cfg, fallback_kf);
+            g_key_file_free(fallback_kf);
+        }
+        else if(g_key_file_load_from_file(kf, path, 0, NULL))
             fm_app_config_load_from_key_file(cfg, kf);
     }
     g_free(path);
@@ -1174,7 +1356,7 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         g_string_append_printf(buf, "pathbar_mode_buttons=%d\n", cfg->pathbar_mode_buttons);
 
         path = g_build_filename(dir_path, "pcmanfm.conf", NULL);
-        g_file_set_contents(path, buf->str, buf->len, NULL);
+        _write_config_atomic_if_changed(path, buf->str, buf->len, TRUE);
         g_free(path);
         g_string_free(buf, TRUE);
 
@@ -1186,6 +1368,104 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
 #endif
     }
     g_free(dir_path);
+}
+
+gboolean fm_app_config_save_libfm(FmConfig *cfg)
+{
+    char *target;
+    char *buf = NULL;
+    gsize len = 0;
+    gboolean saved = FALSE;
+#ifdef __linux__
+    int fd;
+#endif
+
+    target = g_build_filename(g_get_user_config_dir(), "libfm", "libfm.conf", NULL);
+
+#ifdef __linux__
+    /* Serialize libfm.conf in RAM via memfd so libfm's fopen(..., "w")
+     * can never truncate the real config file when disk space runs out. */
+    fd = memfd_create("pcmanfm-libfm-cfg", MFD_CLOEXEC);
+    if (fd >= 0)
+    {
+        char proc_path[64];
+        struct stat st;
+
+        g_snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+        fm_config_save(cfg, proc_path);
+        if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= (off_t)(16 * 1024 * 1024))
+        {
+            gsize total = (gsize)st.st_size;
+            gsize off = 0;
+            buf = g_malloc(total + 1);
+            while (off < total)
+            {
+                ssize_t r = pread(fd, buf + off, total - off, (off_t)off);
+                if (r < 0)
+                {
+                    if (errno == EINTR)
+                        continue;
+                    g_free(buf);
+                    buf = NULL;
+                    break;
+                }
+                if (r == 0)
+                    break;
+                off += (gsize)r;
+            }
+            if (buf)
+            {
+                buf[off] = '\0';
+                len = off;
+            }
+        }
+        close(fd);
+    }
+#endif
+
+    if (!buf)
+    {
+        char *tmp_path = NULL;
+        int tmp_fd = g_file_open_tmp("pcmanfm-libfm-XXXXXX", &tmp_path, NULL);
+        if (tmp_fd >= 0)
+        {
+            close(tmp_fd);
+            fm_config_save(cfg, tmp_path);
+            if (!g_file_get_contents(tmp_path, &buf, &len, NULL))
+            {
+                buf = NULL;
+                len = 0;
+            }
+            g_unlink(tmp_path);
+            g_free(tmp_path);
+        }
+    }
+
+    if (buf && len > 0)
+    {
+        GKeyFile *kf = g_key_file_new();
+        if (g_key_file_load_from_data(kf, buf, len, G_KEY_FILE_NONE, NULL) &&
+            g_key_file_has_group(kf, "config") &&
+            g_key_file_has_group(kf, "ui"))
+        {
+            saved = _write_config_atomic_if_changed(target, buf, len, TRUE);
+        }
+        else
+        {
+            g_warning("pcmanfm: serialized libfm config is invalid, refusing to overwrite %s",
+                      target);
+        }
+        g_key_file_free(kf);
+    }
+    else
+    {
+        g_warning("pcmanfm: failed to serialize libfm config, keeping existing %s",
+                  target);
+    }
+
+    g_free(buf);
+    g_free(target);
+    return saved;
 }
 
 void fm_app_config_set_autorun_choice(FmAppConfig *cfg,

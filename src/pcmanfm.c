@@ -591,7 +591,7 @@ void pcmanfm_save_config(gboolean immediate)
 {
     if(immediate)
     {
-        fm_config_save(fm_config, NULL);
+        fm_app_config_save_libfm(fm_config);
         fm_app_config_save_profile(app_config, profile);
     }
     else
