@@ -179,6 +179,93 @@ static gboolean idle_focus_view(gpointer user_data)
     return FALSE;
 }
 
+static void rtrim_location_smart(GtkEntry* entry)
+{
+    const char* text = gtk_entry_get_text(entry);
+    const char* end = text + strlen(text);
+    const char* p = end;
+
+    while(p > text)
+    {
+        const char* prev = g_utf8_prev_char(p);
+        if(!g_unichar_isspace(g_utf8_get_char(prev)))
+            break;
+        p = prev;
+    }
+
+    if(p == end || p == text)
+        return;
+
+    /* Keep real local paths that legitimately end with whitespace. */
+    if(text[0] == '/' && g_file_test(text, G_FILE_TEST_EXISTS))
+        return;
+    if(text[0] == '~' && text[1] == '/')
+    {
+        char* expanded = g_build_filename(g_get_home_dir(), text + 2, NULL);
+        gboolean exists = g_file_test(expanded, G_FILE_TEST_EXISTS);
+        g_free(expanded);
+        if(exists)
+            return;
+    }
+
+    /* Trim only when the trimmed local path exists (or is "~"). */
+    {
+        char* trimmed = g_strndup(text, (gsize)(p - text));
+        gboolean should_trim = FALSE;
+
+        if(strcmp(trimmed, "~") == 0)
+            should_trim = TRUE;
+        else if(trimmed[0] == '/')
+            should_trim = g_file_test(trimmed, G_FILE_TEST_EXISTS);
+        else if(trimmed[0] == '~' && trimmed[1] == '/')
+        {
+            char* expanded = g_build_filename(g_get_home_dir(), trimmed + 2, NULL);
+            should_trim = g_file_test(expanded, G_FILE_TEST_EXISTS);
+            g_free(expanded);
+        }
+
+        if(should_trim)
+        {
+            glong keep_chars = g_utf8_pointer_to_offset(text, p);
+            gtk_editable_delete_text(GTK_EDITABLE(entry), (gint)keep_chars, -1);
+        }
+        g_free(trimmed);
+    }
+}
+
+static gboolean on_location_key_press(GtkWidget* widget, GdkEventKey* evt, FmMainWin* win)
+{
+    if((evt->keyval == GDK_KEY_Return ||
+        evt->keyval == GDK_KEY_KP_Enter ||
+        evt->keyval == GDK_KEY_ISO_Enter) &&
+       !(evt->state & (GDK_CONTROL_MASK | GDK_MOD1_MASK)))
+    {
+        rtrim_location_smart(GTK_ENTRY(widget));
+    }
+    return FALSE;
+}
+
+static void on_location_changed(GtkEditable* editable, FmMainWin* win)
+{
+    const char* text = gtk_entry_get_text(GTK_ENTRY(editable));
+    const char* p = text;
+    gint n_chars = 0;
+
+    while(*p && g_unichar_isspace(g_utf8_get_char(p)))
+    {
+        p = g_utf8_next_char(p);
+        ++n_chars;
+    }
+
+    if(n_chars > 0)
+    {
+        g_signal_handlers_block_by_func(editable, on_location_changed, win);
+        gtk_editable_delete_text(editable, 0, n_chars);
+        g_signal_handlers_unblock_by_func(editable, on_location_changed, win);
+        g_signal_stop_emission_by_name(editable, "changed");
+    }
+}
+
 static void on_location_activate(GtkEntry* entry, FmMainWin* win)
 {
     FmPath* path = fm_path_entry_get_path(FM_PATH_ENTRY(entry));
@@ -956,6 +1043,8 @@ static void fm_main_win_init(FmMainWin *win)
 
     /* the location bar */
     win->location = fm_path_entry_new();
+    g_signal_connect(win->location, "key-press-event", G_CALLBACK(on_location_key_press), win);
+    g_signal_connect(win->location, "changed", G_CALLBACK(on_location_changed), win);
     g_signal_connect(win->location, "activate", G_CALLBACK(on_location_activate), win);
     if(geteuid() == 0) /* if we're using root, Give the user some warnings */
     {
@@ -1062,6 +1151,8 @@ static void fm_main_win_destroy(GtkObject *object)
     /* Gtk+ runs destroy method twice */
     if(win->win_group)
     {
+        g_signal_handlers_disconnect_by_func(win->location, on_location_key_press, win);
+        g_signal_handlers_disconnect_by_func(win->location, on_location_changed, win);
         g_signal_handlers_disconnect_by_func(win->location, on_location_activate, win);
         g_signal_handlers_disconnect_by_func(win->notebook, on_notebook_switch_page, win);
         g_signal_handlers_disconnect_by_func(win->notebook, on_notebook_page_added, win);
@@ -1510,6 +1601,7 @@ static void on_close_tab(GtkAction* act, FmMainWin* win)
 static void on_go(GtkAction* act, FmMainWin* win)
 {
     /* fm_main_win_chdir_by_name(win, gtk_entry_get_text(GTK_ENTRY(win->location))); */
+    rtrim_location_smart(GTK_ENTRY(win->location));
     g_signal_emit_by_name(win->location, "activate");
 }
 
