@@ -33,6 +33,8 @@
 #include "gseal-gtk-compat.h"
 
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <fnmatch.h>
 
 /* Additional entries for FmFileMenu popup */
@@ -912,6 +914,448 @@ static gboolean on_drag_motion(FmTabLabel *label, GdkDragContext *drag_context,
     return TRUE;
 }
 
+#if GTK_CHECK_VERSION(3, 0, 0)
+/* ---- Dolphin-style circular disk usage ring for FmPlacesView ---- */
+
+#define PLACES_USAGE_TTL_US (10 * G_USEC_PER_SEC)
+
+typedef struct
+{
+    double frac;
+    gboolean valid;
+    gboolean pending;
+    gint64 updated_us;
+} PlacesUsageEntry;
+
+typedef struct
+{
+    GtkCellRenderer parent;
+    double fraction;
+} PcmanfmCellRendererRing;
+
+typedef struct
+{
+    GtkCellRendererClass parent_class;
+} PcmanfmCellRendererRingClass;
+
+#define PCMANFM_TYPE_CELL_RENDERER_RING (pcmanfm_cell_renderer_ring_get_type())
+#define PCMANFM_CELL_RENDERER_RING(obj) \
+    (G_TYPE_CHECK_INSTANCE_CAST((obj), PCMANFM_TYPE_CELL_RENDERER_RING, PcmanfmCellRendererRing))
+
+static GType pcmanfm_cell_renderer_ring_get_type(void);
+G_DEFINE_TYPE(PcmanfmCellRendererRing, pcmanfm_cell_renderer_ring, GTK_TYPE_CELL_RENDERER)
+
+static GHashTable* places_usage_cache = NULL;
+static GPtrArray* places_ring_views = NULL;
+
+static int _places_ring_size(void)
+{
+    int icon_sz = fm_config ? fm_config->pane_icon_size : 16;
+    return CLAMP(icon_sz - 2, 12, 18);
+}
+
+static void pcmanfm_cell_renderer_ring_get_preferred_width(GtkCellRenderer* cell,
+                                                           GtkWidget* widget,
+                                                           gint* minimum_size,
+                                                           gint* natural_size)
+{
+    gint xpad = 0;
+    gint w;
+    (void)widget;
+    gtk_cell_renderer_get_padding(cell, &xpad, NULL);
+    w = _places_ring_size() + 2 * xpad;
+    if (minimum_size)
+        *minimum_size = w;
+    if (natural_size)
+        *natural_size = w;
+}
+
+static void pcmanfm_cell_renderer_ring_get_preferred_height(GtkCellRenderer* cell,
+                                                            GtkWidget* widget,
+                                                            gint* minimum_size,
+                                                            gint* natural_size)
+{
+    gint ypad = 0;
+    gint h;
+    (void)widget;
+    gtk_cell_renderer_get_padding(cell, NULL, &ypad);
+    h = _places_ring_size() + 2 * ypad;
+    if (minimum_size)
+        *minimum_size = h;
+    if (natural_size)
+        *natural_size = h;
+}
+
+static void pcmanfm_cell_renderer_ring_render(GtkCellRenderer* cell,
+                                              cairo_t* cr,
+                                              GtkWidget* widget,
+                                              const GdkRectangle* background_area,
+                                              const GdkRectangle* cell_area,
+                                              GtkCellRendererState flags)
+{
+    PcmanfmCellRendererRing* ring = PCMANFM_CELL_RENDERER_RING(cell);
+    double frac = CLAMP(ring->fraction, 0.0, 1.0);
+    gint xpad = 0, ypad = 0;
+    int avail_w, avail_h, size;
+    double cx, cy, line_w, radius;
+    gboolean selected = (flags & GTK_CELL_RENDERER_SELECTED) != 0;
+    GtkStyleContext* ctx = gtk_widget_get_style_context(widget);
+    GtkStateFlags state = gtk_cell_renderer_get_state(cell, widget, flags);
+    GdkRGBA fg = { 0.9, 0.9, 0.9, 1.0 };
+    GdkRGBA bg = { 0.1, 0.1, 0.1, 1.0 };
+    GdkRGBA fill = { 0.32, 0.58, 0.89, 0.95 };
+    double bg_lum = 0.5;
+    (void)background_area;
+
+    gtk_cell_renderer_get_padding(cell, &xpad, &ypad);
+    avail_w = cell_area->width - 2 * xpad;
+    avail_h = cell_area->height - 2 * ypad;
+    size = MIN(_places_ring_size(), MIN(avail_w, avail_h));
+    if (size < 8)
+        return;
+
+    cx = cell_area->x + cell_area->width * 0.5;
+    cy = cell_area->y + cell_area->height * 0.5;
+    line_w = (size >= 16) ? 2.5 : 2.1;
+    radius = (size - line_w) * 0.5;
+
+    gtk_style_context_get_color(ctx, state, &fg);
+    if (gtk_style_context_lookup_color(ctx, "theme_bg_color", &bg))
+        bg_lum = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue;
+
+    cairo_save(cr);
+    cairo_set_line_width(cr, line_w);
+
+    /* Background ring track */
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, cx, cy, radius, 0.0, 2.0 * G_PI);
+    cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, selected ? 0.30 : 0.22);
+    cairo_stroke(cr);
+
+    /* Used-space arc starting at 12 o'clock */
+    if (frac > 0.0)
+    {
+        double sweep = (frac >= 0.999) ? (2.0 * G_PI) : MAX(0.18, 2.0 * G_PI * frac);
+
+        if (frac >= 0.90)
+        {
+            if (selected)
+            { fill.red = 1.0; fill.green = 0.48; fill.blue = 0.48; fill.alpha = 1.0; }
+            else
+            { fill.red = 0.88; fill.green = 0.32; fill.blue = 0.32; fill.alpha = 0.95; }
+        }
+        else if (frac >= 0.75)
+        {
+            if (selected)
+            { fill.red = 1.0; fill.green = 0.78; fill.blue = 0.38; fill.alpha = 1.0; }
+            else
+            { fill.red = 0.90; fill.green = 0.64; fill.blue = 0.24; fill.alpha = 0.95; }
+        }
+        else if (selected)
+        {
+            fill = fg;
+            fill.alpha = 0.95;
+        }
+        else
+        {
+            GdkRGBA accent;
+            if (gtk_style_context_lookup_color(ctx, "theme_selected_bg_color", &accent) &&
+                accent.alpha >= 0.3)
+            {
+                double acc_lum = 0.2126 * accent.red + 0.7152 * accent.green + 0.0722 * accent.blue;
+                double cmax = MAX(accent.red, MAX(accent.green, accent.blue));
+                double cmin = MIN(accent.red, MIN(accent.green, accent.blue));
+                if ((cmax - cmin) >= 0.15 || ABS(acc_lum - bg_lum) >= 0.25)
+                {
+                    fill = accent;
+                    fill.alpha = 0.95;
+                }
+            }
+        }
+
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, cx, cy, radius, -G_PI_2, -G_PI_2 + sweep);
+        cairo_set_source_rgba(cr, fill.red, fill.green, fill.blue, fill.alpha);
+        cairo_stroke(cr);
+    }
+
+    cairo_restore(cr);
+}
+
+static void pcmanfm_cell_renderer_ring_init(PcmanfmCellRendererRing* self)
+{
+    self->fraction = 0.0;
+}
+
+static void pcmanfm_cell_renderer_ring_class_init(PcmanfmCellRendererRingClass* klass)
+{
+    GtkCellRendererClass* cell_class = GTK_CELL_RENDERER_CLASS(klass);
+    cell_class->get_preferred_width = pcmanfm_cell_renderer_ring_get_preferred_width;
+    cell_class->get_preferred_height = pcmanfm_cell_renderer_ring_get_preferred_height;
+    cell_class->render = pcmanfm_cell_renderer_ring_render;
+}
+
+static gboolean _home_is_separate_mount(void)
+{
+    static gint cached = -1;
+    if (cached == -1)
+    {
+        struct stat st_home, st_root;
+        const char* home = g_get_home_dir();
+        if (home && stat(home, &st_home) == 0 && stat("/", &st_root) == 0)
+            cached = (st_home.st_dev != st_root.st_dev) ? 1 : 0;
+        else
+            cached = 0;
+    }
+    return cached == 1;
+}
+
+static char* _places_item_get_usage_path(FmPlacesItem* item)
+{
+    FmPlacesType type;
+
+    if (!item)
+        return NULL;
+
+    type = fm_places_item_get_type(item);
+    if (type == FM_PLACES_ITEM_VOLUME || type == FM_PLACES_ITEM_MOUNT)
+    {
+        GMount* mnt = NULL;
+        gboolean unref_mnt = FALSE;
+        char* path = NULL;
+
+        if (type == FM_PLACES_ITEM_VOLUME)
+        {
+            if (fm_places_item_is_mounted(item))
+            {
+                GVolume* vol = fm_places_item_get_volume(item);
+                if (vol)
+                {
+                    mnt = g_volume_get_mount(vol);
+                    unref_mnt = TRUE;
+                }
+            }
+        }
+        else
+            mnt = fm_places_item_get_mount(item);
+
+        if (mnt)
+        {
+            GFile* root = g_mount_get_root(mnt);
+            if (root)
+            {
+                if (g_file_is_native(root))
+                    path = g_file_get_path(root);
+                g_object_unref(root);
+            }
+            if (unref_mnt)
+                g_object_unref(mnt);
+        }
+        return path;
+    }
+
+    if (type == FM_PLACES_ITEM_PATH)
+    {
+        FmPath* fp = fm_places_item_get_path(item);
+        if (fp && fm_path_is_native(fp))
+        {
+            if (fm_path_equal(fp, fm_path_get_root()))
+                return g_strdup("/");
+            if (fm_path_equal(fp, fm_path_get_home()) &&
+                ((fm_config && !fm_config->places_root) || _home_is_separate_mount()))
+                return fm_path_to_str(fp);
+        }
+    }
+
+    return NULL;
+}
+
+static void on_places_fs_info_ready(GObject* source, GAsyncResult* res, gpointer user_data)
+{
+    char* path = user_data;
+    GFileInfo* info = g_file_query_filesystem_info_finish(G_FILE(source), res, NULL);
+    PlacesUsageEntry* entry = places_usage_cache
+        ? g_hash_table_lookup(places_usage_cache, path)
+        : NULL;
+
+    if (entry)
+    {
+        gboolean was_valid = entry->valid;
+        double old_frac = entry->frac;
+
+        entry->pending = FALSE;
+        entry->updated_us = g_get_monotonic_time();
+        entry->valid = FALSE;
+
+        if (info &&
+            g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_FILESYSTEM_SIZE) &&
+            g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_FILESYSTEM_FREE))
+        {
+            guint64 total = g_file_info_get_attribute_uint64(info, G_FILE_ATTRIBUTE_FILESYSTEM_SIZE);
+            guint64 free_sp = g_file_info_get_attribute_uint64(info, G_FILE_ATTRIBUTE_FILESYSTEM_FREE);
+            if (total > 0)
+            {
+                guint64 used = (total > free_sp) ? (total - free_sp) : 0;
+                entry->frac = CLAMP((double)used / (double)total, 0.0, 1.0);
+                entry->valid = TRUE;
+            }
+        }
+
+        if (places_ring_views &&
+            (was_valid != entry->valid || (entry->valid && ABS(old_frac - entry->frac) >= 0.002)))
+        {
+            guint i;
+            for (i = 0; i < places_ring_views->len; i++)
+            {
+                GtkWidget* pv = g_ptr_array_index(places_ring_views, i);
+                if (was_valid != entry->valid)
+                {
+                    GtkTreeViewColumn* col = gtk_tree_view_get_column(GTK_TREE_VIEW(pv), 0);
+                    if (col)
+                        gtk_tree_view_column_queue_resize(col);
+                }
+                gtk_widget_queue_draw(pv);
+            }
+        }
+    }
+
+    if (info)
+        g_object_unref(info);
+    g_free(path);
+}
+
+static gboolean places_usage_lookup(const char* path, double* out_frac)
+{
+    PlacesUsageEntry* entry;
+    gint64 now = g_get_monotonic_time();
+
+    if (!places_usage_cache)
+        places_usage_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+
+    entry = g_hash_table_lookup(places_usage_cache, path);
+    if (!entry)
+    {
+        entry = g_new0(PlacesUsageEntry, 1);
+        g_hash_table_insert(places_usage_cache, g_strdup(path), entry);
+    }
+
+    if (!entry->pending &&
+        (entry->updated_us == 0 || (now - entry->updated_us) >= PLACES_USAGE_TTL_US))
+    {
+        GFile* f = g_file_new_for_path(path);
+        entry->pending = TRUE;
+        g_file_query_filesystem_info_async(
+            f,
+            G_FILE_ATTRIBUTE_FILESYSTEM_SIZE "," G_FILE_ATTRIBUTE_FILESYSTEM_FREE,
+            G_PRIORITY_LOW,
+            NULL,
+            on_places_fs_info_ready,
+            g_strdup(path));
+        g_object_unref(f);
+    }
+
+    if (entry->valid)
+    {
+        *out_frac = entry->frac;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void places_ring_cell_data_func(GtkCellLayout* cell_layout,
+                                       GtkCellRenderer* cell,
+                                       GtkTreeModel* tree_model,
+                                       GtkTreeIter* iter,
+                                       gpointer user_data)
+{
+    FmPlacesItem* item = NULL;
+    char* path;
+    double frac = 0.0;
+    (void)cell_layout;
+    (void)user_data;
+
+    gtk_tree_model_get(tree_model, iter, FM_PLACES_MODEL_COL_INFO, &item, -1);
+    path = _places_item_get_usage_path(item);
+    if (path && places_usage_lookup(path, &frac))
+    {
+        PCMANFM_CELL_RENDERER_RING(cell)->fraction = frac;
+        gtk_cell_renderer_set_visible(cell, TRUE);
+    }
+    else
+        gtk_cell_renderer_set_visible(cell, FALSE);
+    g_free(path);
+}
+
+static void on_places_view_destroyed(gpointer data, GObject* where_the_object_was)
+{
+    (void)data;
+    if (places_ring_views)
+        g_ptr_array_remove_fast(places_ring_views, where_the_object_was);
+}
+
+static GtkWidget* _find_places_view(GtkWidget* widget)
+{
+    if (!widget)
+        return NULL;
+    if (FM_IS_PLACES_VIEW(widget))
+        return widget;
+    if (GTK_IS_CONTAINER(widget))
+    {
+        GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
+        GList* l;
+        for (l = children; l; l = l->next)
+        {
+            GtkWidget* found = _find_places_view(GTK_WIDGET(l->data));
+            if (found)
+            {
+                g_list_free(children);
+                return found;
+            }
+        }
+        g_list_free(children);
+    }
+    return NULL;
+}
+
+static void attach_places_usage_ring(FmSidePane* sp)
+{
+    GtkWidget* pv;
+    GtkTreeViewColumn* col;
+    GtkCellRenderer* ring;
+
+    if (!sp || fm_side_pane_get_mode(sp) != FM_SP_PLACES)
+        return;
+    pv = _find_places_view(GTK_WIDGET(sp));
+    if (!pv || g_object_get_data(G_OBJECT(pv), "pcmanfm-ring-attached"))
+        return;
+
+    col = gtk_tree_view_get_column(GTK_TREE_VIEW(pv), 0);
+    if (!col)
+        return;
+
+    g_object_set_data(G_OBJECT(pv), "pcmanfm-ring-attached", GINT_TO_POINTER(1));
+    ring = GTK_CELL_RENDERER(g_object_new(PCMANFM_TYPE_CELL_RENDERER_RING, NULL));
+    gtk_cell_renderer_set_padding(ring, 3, 0);
+    gtk_cell_renderer_set_visible(ring, FALSE);
+    gtk_tree_view_column_pack_end(col, ring, FALSE);
+    gtk_cell_layout_reorder(GTK_CELL_LAYOUT(col), ring, 2);
+    gtk_cell_layout_set_cell_data_func(GTK_CELL_LAYOUT(col), ring,
+                                       places_ring_cell_data_func, NULL, NULL);
+
+    if (!places_ring_views)
+        places_ring_views = g_ptr_array_new();
+    g_ptr_array_add(places_ring_views, pv);
+    g_object_weak_ref(G_OBJECT(pv), on_places_view_destroyed, NULL);
+}
+
+static void on_side_pane_mode_changed(FmSidePane* sp, gpointer user_data)
+{
+    (void)user_data;
+    attach_places_usage_ring(sp);
+}
+#endif /* GTK >= 3.0.0 */
+
 static void fm_tab_page_init(FmTabPage *page)
 {
     GtkPaned* paned = GTK_PANED(page);
@@ -924,6 +1368,11 @@ static void fm_tab_page_init(FmTabPage *page)
 
     page->side_pane = fm_side_pane_new();
     fm_side_pane_set_mode(page->side_pane, (mode & FM_SP_MODE_MASK));
+#if GTK_CHECK_VERSION(3, 0, 0)
+    attach_places_usage_ring(page->side_pane);
+    g_signal_connect(page->side_pane, "mode-changed",
+                     G_CALLBACK(on_side_pane_mode_changed), NULL);
+#endif
 #if FM_CHECK_VERSION(1, 2, 0)
     fm_side_pane_set_popup_updater(page->side_pane, _update_sidepane_popup, page);
     if (app_config->home_path && app_config->home_path[0])
