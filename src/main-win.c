@@ -751,6 +751,8 @@ static void fm_main_win_init(FmMainWin *win)
 #endif
     GtkShadowType shadow_type;
 
+    pcmanfm_enable_rgba_visual(GTK_WIDGET(win));
+
     pcmanfm_ref();
     all_wins = g_slist_prepend(all_wins, win);
 

@@ -73,6 +73,56 @@ static char* window_role = NULL;
 
 static int n_pcmanfm_ref = 0;
 
+#if GTK_CHECK_VERSION(3, 0, 0)
+static void (*orig_gtk_window_realize)(GtkWidget* widget) = NULL;
+static gpointer gtk_window_class_ref = NULL;
+
+void pcmanfm_enable_rgba_visual(GtkWidget* widget)
+{
+    GdkScreen* screen;
+    GdkVisual* visual;
+
+    if(!widget || gtk_widget_get_realized(widget))
+        return;
+    screen = gtk_widget_get_screen(widget);
+    visual = screen ? gdk_screen_get_rgba_visual(screen) : NULL;
+    if(visual)
+    {
+        gtk_widget_set_visual(widget, visual);
+        gtk_widget_set_app_paintable(widget, TRUE);
+    }
+}
+
+static void pcmanfm_gtk_window_realize(GtkWidget* widget)
+{
+    if(GTK_IS_WINDOW(widget) &&
+       !FM_IS_DESKTOP(widget) &&
+       gtk_window_get_window_type(GTK_WINDOW(widget)) == GTK_WINDOW_TOPLEVEL)
+    {
+        pcmanfm_enable_rgba_visual(widget);
+    }
+    if(orig_gtk_window_realize)
+        orig_gtk_window_realize(widget);
+}
+
+static void pcmanfm_install_rgba_window_hook(void)
+{
+    GtkWidgetClass* wclass;
+
+    if(gtk_window_class_ref)
+        return;
+    gtk_window_class_ref = g_type_class_ref(GTK_TYPE_WINDOW);
+    wclass = GTK_WIDGET_CLASS(gtk_window_class_ref);
+    orig_gtk_window_realize = wclass->realize;
+    wclass->realize = pcmanfm_gtk_window_realize;
+}
+#else
+void pcmanfm_enable_rgba_visual(GtkWidget* widget)
+{
+    (void)widget;
+}
+#endif
+
 static GOptionEntry opt_entries[] =
 {
     /* options only acceptable by first pcmanfm instance. These options are not passed through IPC */
@@ -249,6 +299,11 @@ int main(int argc, char** argv)
         signal( SIGTERM, unix_signal_handler );
         signal( SIGINT, unix_signal_handler );
     }
+
+#if GTK_CHECK_VERSION(3, 0, 0)
+    /* Enable RGBA visual on all toplevel windows and dialogs (including libfm dialogs). */
+    pcmanfm_install_rgba_window_hook();
+#endif
 
     config = fm_app_config_new(); /* this automatically load libfm config file. */
 
