@@ -110,6 +110,7 @@ static void on_toolbar_new_win(GtkToggleAction *act, FmMainWin *win);
 static void on_toolbar_new_tab(GtkToggleAction *act, FmMainWin *win);
 static void on_toolbar_nav(GtkToggleAction *act, FmMainWin *win);
 static void on_toolbar_home(GtkToggleAction *act, FmMainWin *win);
+static void on_show_menubar(GtkToggleAction *action, FmMainWin *win);
 static void on_show_status(GtkToggleAction *action, FmMainWin *win);
 static void on_change_mode(GtkRadioAction* act, GtkRadioAction *cur, FmMainWin* win);
 static void on_sort_by(GtkRadioAction* act, GtkRadioAction *cur, FmMainWin* win);
@@ -784,6 +785,16 @@ static void on_toolsbar_changed(FmAppConfig *cfg, FmMainWin *win)
     win->in_update = FALSE;
 }
 
+static void on_menubar_changed(FmAppConfig *cfg, FmMainWin *win)
+{
+    GtkAction *act;
+
+    gtk_widget_set_visible(win->menubar, cfg->show_menubar);
+    act = gtk_ui_manager_get_action(win->ui, "/menubar/ViewMenu/ShowMenubar");
+    if (act && gtk_toggle_action_get_active(GTK_TOGGLE_ACTION(act)) != cfg->show_menubar)
+        gtk_toggle_action_set_active(GTK_TOGGLE_ACTION(act), cfg->show_menubar);
+}
+
 static void on_statusbar_changed(FmAppConfig *cfg, FmMainWin *win)
 {
     gtk_widget_set_visible(GTK_WIDGET(win->statusbar), cfg->show_statusbar);
@@ -1038,7 +1049,10 @@ static void fm_main_win_init(FmMainWin *win)
     if (atk_obj)
         atk_object_set_name(atk_obj, _("History"));
 
+    win->menubar = menubar;
     gtk_box_pack_start( vbox, menubar, FALSE, TRUE, 0 );
+    g_signal_connect(app_config, "changed::menubar",
+                     G_CALLBACK(on_menubar_changed), win);
     gtk_box_pack_start( vbox, GTK_WIDGET(win->toolbar), FALSE, TRUE, 0 );
 
     /* load bookmarks menu */
@@ -1181,6 +1195,7 @@ static void fm_main_win_destroy(GtkObject *object)
         g_signal_handlers_disconnect_by_func(win->notebook, on_notebook_page_added, win);
         g_signal_handlers_disconnect_by_func(win->notebook, on_notebook_page_removed, win);
         g_signal_handlers_disconnect_by_func(app_config, on_toolsbar_changed, win);
+        g_signal_handlers_disconnect_by_func(app_config, on_menubar_changed, win);
         g_signal_handlers_disconnect_by_func(app_config, on_statusbar_changed, win);
         g_signal_handlers_disconnect_by_func(app_config, on_always_show_tabs_changed, win);
 
@@ -1966,7 +1981,10 @@ FmMainWin* fm_main_win_add_win(FmMainWin* win, FmPath* path)
     gtk_toggle_action_set_active(GTK_TOGGLE_ACTION(act), app_config->tb.nav);
     act = gtk_ui_manager_get_action(win->ui, "/menubar/ViewMenu/Toolbar/ToolbarHome");
     gtk_toggle_action_set_active(GTK_TOGGLE_ACTION(act), app_config->tb.home);
-    /* the same for statusbar */
+    /* the same for menubar and statusbar */
+    act = gtk_ui_manager_get_action(win->ui, "/menubar/ViewMenu/ShowMenubar");
+    gtk_toggle_action_set_active(GTK_TOGGLE_ACTION(act), app_config->show_menubar);
+    gtk_widget_set_visible(win->menubar, app_config->show_menubar);
     act = gtk_ui_manager_get_action(win->ui, "/menubar/ViewMenu/ShowStatus");
     gtk_toggle_action_set_active(GTK_TOGGLE_ACTION(act), app_config->show_statusbar);
     gtk_widget_set_visible(GTK_WIDGET(win->statusbar), app_config->show_statusbar);
@@ -2917,6 +2935,19 @@ static void on_dual_pane(GtkToggleAction* act, FmMainWin* win)
             }
         }
         win->enable_passive_view = FALSE;
+    }
+}
+
+static void on_show_menubar(GtkToggleAction *action, FmMainWin *win)
+{
+    gboolean active;
+
+    active = gtk_toggle_action_get_active(action);
+    if (active != app_config->show_menubar)
+    {
+        app_config->show_menubar = active;
+        fm_config_emit_changed(fm_config, "menubar");
+        pcmanfm_save_config(FALSE);
     }
 }
 
