@@ -52,7 +52,8 @@ typedef enum
     FM_WP_CENTER,
     FM_WP_TILE,
     FM_WP_CROP,
-    FM_WP_SCREEN
+    FM_WP_SCREEN,
+    FM_WP_TRANSPARENT
 }FmWallpaperMode;
 
 typedef enum

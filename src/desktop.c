@@ -34,6 +34,7 @@
 #include <gdk/gdkkeysyms.h>
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
+#include <X11/Xutil.h>
 #include <math.h>
 
 #include <cairo-xlib.h>
@@ -1863,6 +1864,13 @@ static void paint_item(FmDesktop* self, FmDesktopItem* item, cairo_t* cr, GdkRec
         gdk_cairo_rectangle(cr, &item->text_rect);
 #if GTK_CHECK_VERSION(3, 0, 0)
         gtk_style_context_get_background_color(style, GTK_STATE_FLAG_SELECTED, &rgba);
+        if(rgba.alpha < 0.1)
+        {
+            rgba.red = 0.32;
+            rgba.green = 0.58;
+            rgba.blue = 0.89;
+            rgba.alpha = 0.45;
+        }
         gdk_cairo_set_source_rgba(cr, &rgba);
 #else
         gdk_cairo_set_source_color(cr, &style->bg[GTK_STATE_SELECTED]);
@@ -2099,6 +2107,9 @@ static void _free_cache_image(FmBackgroundCache *cache)
 
 static void _clear_bg_cache(FmDesktop *self)
 {
+#if GTK_CHECK_VERSION(3, 0, 0)
+    self->active_bg = NULL;
+#endif
     while(self->cache)
     {
         FmBackgroundCache *bg = self->cache;
@@ -2108,6 +2119,87 @@ static void _clear_bg_cache(FmDesktop *self)
         g_free(bg->filename);
         g_free(bg);
     }
+}
+
+#if GTK_CHECK_VERSION(3, 0, 0)
+static gboolean _desktop_has_rgba_window(GdkWindow *window)
+{
+    GdkVisual *visual = window ? gdk_window_get_visual(window) : NULL;
+    return visual && gdk_visual_get_depth(visual) == 32;
+}
+
+static void _desktop_update_css(FmDesktop *desktop)
+{
+    if (!desktop->css)
+        return;
+    if (desktop->conf.wallpaper_mode == FM_WP_TRANSPARENT)
+    {
+        gtk_css_provider_load_from_data(
+            desktop->css,
+            "FmDesktop {\n"
+            "  background-color: transparent;\n"
+            "  background-image: none;\n"
+            "}",
+            -1, NULL);
+    }
+    else
+    {
+        char *css_data = g_strdup_printf("FmDesktop {\n"
+                                             "background-color: #%02x%02x%02x\n"
+                                         "}",
+                                         desktop->conf.desktop_bg.red/256,
+                                         desktop->conf.desktop_bg.green/256,
+                                         desktop->conf.desktop_bg.blue/256);
+        gtk_css_provider_load_from_data(desktop->css, css_data, -1, NULL);
+        g_free(css_data);
+    }
+}
+#endif
+
+static gboolean _wm_supports_desktop_window(GdkScreen *screen)
+{
+    Display *dpy;
+    Window root;
+    Atom net_supported, type_desktop;
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char *data = NULL;
+    gboolean supported = FALSE;
+
+    if (!screen)
+        return TRUE;
+#if GTK_CHECK_VERSION(3, 0, 0)
+    if (!GDK_IS_X11_SCREEN(screen))
+        return TRUE;
+#endif
+    dpy = GDK_SCREEN_XDISPLAY(screen);
+    root = GDK_WINDOW_XID(gdk_screen_get_root_window(screen));
+    net_supported = gdk_x11_get_xatom_by_name_for_display(
+        gdk_screen_get_display(screen), "_NET_SUPPORTED");
+    type_desktop = gdk_x11_get_xatom_by_name_for_display(
+        gdk_screen_get_display(screen), "_NET_WM_WINDOW_TYPE_DESKTOP");
+
+    if (XGetWindowProperty(dpy, root, net_supported, 0, 1024, False, XA_ATOM,
+                           &actual_type, &actual_format, &nitems, &bytes_after,
+                           &data) == Success && data)
+    {
+        if (actual_type == XA_ATOM && actual_format == 32)
+        {
+            Atom *atoms = (Atom *)data;
+            unsigned long i;
+            for (i = 0; i < nitems; i++)
+            {
+                if (atoms[i] == type_desktop)
+                {
+                    supported = TRUE;
+                    break;
+                }
+            }
+        }
+        XFree(data);
+    }
+    return supported;
 }
 
 static void update_background(FmDesktop* desktop, int is_it)
@@ -2129,6 +2221,23 @@ static void update_background(FmDesktop* desktop, int is_it)
     int screen_num = gdk_screen_get_number(screen);
 
     char *wallpaper;
+
+#if GTK_CHECK_VERSION(3, 0, 0)
+    if (desktop->conf.wallpaper_mode == FM_WP_TRANSPARENT)
+    {
+        /* Keep user's external wallpaper untouched (do not write _XROOTPMAP_ID). */
+        _clear_bg_cache(desktop);
+        _desktop_update_css(desktop);
+        if (window)
+        {
+            pattern = cairo_pattern_create_rgba(0.0, 0.0, 0.0, 0.0);
+            gdk_window_set_background_pattern(window, pattern);
+            cairo_pattern_destroy(pattern);
+            gdk_window_invalidate_rect(window, NULL, TRUE);
+        }
+        return;
+    }
+#endif
 
     if (!desktop->conf.wallpaper_common)
     {
@@ -2207,7 +2316,9 @@ static void update_background(FmDesktop* desktop, int is_it)
         wallpaper = desktop->conf.wallpaper;
     }
 
-    if(desktop->conf.wallpaper_mode != FM_WP_COLOR && wallpaper && *wallpaper)
+    if(desktop->conf.wallpaper_mode != FM_WP_COLOR &&
+       desktop->conf.wallpaper_mode != FM_WP_TRANSPARENT &&
+       wallpaper && *wallpaper)
     {
         struct stat st; /* for mtime */
 
@@ -2226,6 +2337,10 @@ static void update_background(FmDesktop* desktop, int is_it)
             if(cache)
             {
                 /* the same file but mode was changed */
+#if GTK_CHECK_VERSION(3, 0, 0)
+                if(desktop->active_bg == cache->bg)
+                    desktop->active_bg = NULL;
+#endif
                 _free_cache_image(cache);
             }
             else if(desktop->cache)
@@ -2253,11 +2368,18 @@ static void update_background(FmDesktop* desktop, int is_it)
     if(!cache) /* solid color only */
     {
 #if GTK_CHECK_VERSION(3, 0, 0)
-        pattern = cairo_pattern_create_rgb(desktop->conf.desktop_bg.red / 65535.0,
-                                           desktop->conf.desktop_bg.green / 65535.0,
-                                           desktop->conf.desktop_bg.blue / 65535.0);
-        gdk_window_set_background_pattern(window, pattern);
-        cairo_pattern_destroy(pattern);
+        desktop->active_bg = NULL;
+        _desktop_update_css(desktop);
+        if (_desktop_has_rgba_window(window))
+            gdk_window_set_background_pattern(window, NULL);
+        else
+        {
+            pattern = cairo_pattern_create_rgb(desktop->conf.desktop_bg.red / 65535.0,
+                                               desktop->conf.desktop_bg.green / 65535.0,
+                                               desktop->conf.desktop_bg.blue / 65535.0);
+            gdk_window_set_background_pattern(window, pattern);
+            cairo_pattern_destroy(pattern);
+        }
 #else
         GdkColor bg = desktop->conf.desktop_bg;
 
@@ -2356,7 +2478,8 @@ static void update_background(FmDesktop* desktop, int is_it)
             x = (dest_w - src_w)/2;
             y = (dest_h - src_h)/2;
             break;
-        case FM_WP_COLOR: ; /* handled above */
+        case FM_WP_COLOR:
+        case FM_WP_TRANSPARENT: ; /* handled above */
         }
         gdk_cairo_set_source_pixbuf(cr, pix, x, y);
         cairo_paint(cr);
@@ -2364,9 +2487,20 @@ static void update_background(FmDesktop* desktop, int is_it)
         cache->wallpaper_mode = desktop->conf.wallpaper_mode;
     }
 #if GTK_CHECK_VERSION(3, 0, 0)
-    pattern = cairo_pattern_create_for_surface(cache->bg);
-    gdk_window_set_background_pattern(window, pattern);
-    cairo_pattern_destroy(pattern);
+    _desktop_update_css(desktop);
+    if (_desktop_has_rgba_window(window))
+    {
+        /* Avoid X11 BadMatch when setting a 24-bit pixmap onto a 32-bit RGBA window. */
+        desktop->active_bg = cache->bg;
+        gdk_window_set_background_pattern(window, NULL);
+    }
+    else
+    {
+        desktop->active_bg = NULL;
+        pattern = cairo_pattern_create_for_surface(cache->bg);
+        gdk_window_set_background_pattern(window, pattern);
+        cairo_pattern_destroy(pattern);
+    }
 #else
     gdk_window_set_back_pixmap(window, cache->bg, FALSE);
 #endif
@@ -2518,6 +2652,300 @@ static void on_rows_reordered(FmFolderModel* model, GtkTreePath* parent_tp, GtkT
 /* ---------------------------------------------------------------------
     Events handlers */
 
+static gboolean _is_conky_window(Display* dpy, Window win)
+{
+    XClassHint ch = { NULL, NULL };
+    gboolean is_conky = FALSE;
+
+    if (win == None)
+        return FALSE;
+    if (XGetClassHint(dpy, win, &ch))
+    {
+        if ((ch.res_class && g_ascii_strncasecmp(ch.res_class, "conky", 5) == 0) ||
+            (ch.res_name && g_ascii_strncasecmp(ch.res_name, "conky", 5) == 0))
+            is_conky = TRUE;
+        if (ch.res_name)
+            XFree(ch.res_name);
+        if (ch.res_class)
+            XFree(ch.res_class);
+    }
+    return is_conky;
+}
+
+static gboolean _is_own_desktop_window(Window win)
+{
+    int i;
+    if (win == None || !desktops)
+        return FALSE;
+    for (i = 0; i < n_screens; i++)
+    {
+        if (desktops[i] && gtk_widget_get_realized(GTK_WIDGET(desktops[i])))
+        {
+            GdkWindow* gw = gtk_widget_get_window(GTK_WIDGET(desktops[i]));
+            if (gw &&
+#if GTK_CHECK_VERSION(3, 0, 0)
+                GDK_IS_X11_WINDOW(gw) &&
+#endif
+                GDK_WINDOW_XID(gw) == win)
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Keep FmDesktop strictly below all dwm windows and bars, yet directly above conky. */
+static void _restack_desktop_above_conky(FmDesktop* self)
+{
+    GdkScreen* screen;
+    GdkWindow* root;
+    GdkWindow* gdk_win;
+    Display* dpy;
+    Window root_xid, self_xid;
+    Window ret_root, ret_parent, *children = NULL;
+    unsigned int nchildren = 0, i;
+    int self_idx = -1, highest_conky_idx = -1, lowest_other_idx = -1;
+
+    if (!self || !gtk_widget_get_realized(GTK_WIDGET(self)))
+        return;
+    gdk_win = gtk_widget_get_window(GTK_WIDGET(self));
+    screen = gtk_widget_get_screen(GTK_WIDGET(self));
+    if (!gdk_win || !screen)
+        return;
+    if (!self->override_redirect)
+    {
+        gdk_window_lower(gdk_win);
+        return;
+    }
+#if GTK_CHECK_VERSION(3, 0, 0)
+    if (!GDK_IS_X11_WINDOW(gdk_win))
+    {
+        gdk_window_lower(gdk_win);
+        return;
+    }
+#endif
+    root = gdk_screen_get_root_window(screen);
+    if (!root)
+        return;
+    dpy = GDK_SCREEN_XDISPLAY(screen);
+    root_xid = GDK_WINDOW_XID(root);
+    self_xid = GDK_WINDOW_XID(gdk_win);
+
+    gdk_error_trap_push();
+    if (XQueryTree(dpy, root_xid, &ret_root, &ret_parent, &children, &nchildren) && children)
+    {
+        gboolean* conky_or = g_new0(gboolean, nchildren);
+        gboolean above_all_conky, below_all_other, conky_below_other;
+
+        for (i = 0; i < nchildren; i++)
+        {
+            XWindowAttributes wa;
+            if (children[i] == self_xid)
+            {
+                self_idx = (int)i;
+                continue;
+            }
+            if (_is_own_desktop_window(children[i]))
+                continue;
+            if (!XGetWindowAttributes(dpy, children[i], &wa))
+                continue;
+            if (wa.map_state != IsViewable || wa.class != InputOutput)
+                continue;
+            if (_is_conky_window(dpy, children[i]))
+            {
+                conky_or[i] = wa.override_redirect ? TRUE : FALSE;
+                highest_conky_idx = (int)i;
+            }
+            else if (lowest_other_idx < 0)
+                lowest_other_idx = (int)i;
+        }
+
+        above_all_conky = (highest_conky_idx < 0 || self_idx > highest_conky_idx);
+        below_all_other = (lowest_other_idx < 0 || self_idx < lowest_other_idx);
+        conky_below_other = (highest_conky_idx < 0 || lowest_other_idx < 0 ||
+                             highest_conky_idx < lowest_other_idx);
+
+        if (self_idx >= 0 && !(above_all_conky && below_all_other && conky_below_other))
+        {
+            if (highest_conky_idx >= 0 && conky_below_other)
+            {
+                /* Place self directly above conky; works even if conky is WM-managed. */
+                XWindowChanges wc;
+                wc.sibling = children[highest_conky_idx];
+                wc.stack_mode = Above;
+                XConfigureWindow(dpy, self_xid, CWSibling | CWStackMode, &wc);
+            }
+            else
+            {
+                if (!below_all_other || highest_conky_idx < 0)
+                    XLowerWindow(dpy, self_xid);
+                for (i = 0; i < nchildren; i++)
+                {
+                    if (conky_or[i])
+                    {
+                        XWindowChanges wc;
+                        wc.sibling = self_xid;
+                        wc.stack_mode = Below;
+                        XConfigureWindow(dpy, children[i], CWSibling | CWStackMode, &wc);
+                    }
+                }
+            }
+        }
+        g_free(conky_or);
+        XFree(children);
+    }
+    else
+        gdk_window_lower(gdk_win);
+    gdk_error_trap_pop_ignored();
+}
+
+static gboolean on_desktop_restack_idle(gpointer user_data)
+{
+    FmDesktop* self = FM_DESKTOP(user_data);
+    self->restack_idle_id = 0;
+    _restack_desktop_above_conky(self);
+    return FALSE;
+}
+
+static gboolean _adjust_workarea_for_unmanaged_bar(FmDesktop* desktop,
+                                                   const GdkRectangle* mon_geom)
+{
+    GdkScreen* screen = gtk_widget_get_screen(GTK_WIDGET(desktop));
+    GdkWindow* root;
+    GdkWindow* self_win;
+    Display* dpy;
+    Window root_xid, self_xid = None;
+    Window ret_root, ret_parent, *children = NULL;
+    unsigned int nchildren = 0, i;
+    int top_inset = 0, bot_inset = 0;
+    Atom wm_type_atom, dock_atom, desktop_type_atom;
+
+    if (!desktop->override_redirect || !screen || !mon_geom)
+        return FALSE;
+#if GTK_CHECK_VERSION(3, 0, 0)
+    if (!GDK_IS_X11_SCREEN(screen))
+        return FALSE;
+#endif
+    root = gdk_screen_get_root_window(screen);
+    self_win = gtk_widget_get_window(GTK_WIDGET(desktop));
+    if (!root)
+        return FALSE;
+    dpy = GDK_SCREEN_XDISPLAY(screen);
+    root_xid = GDK_WINDOW_XID(root);
+    if (self_win)
+        self_xid = GDK_WINDOW_XID(self_win);
+
+    wm_type_atom = gdk_x11_get_xatom_by_name_for_display(
+        gdk_screen_get_display(screen), "_NET_WM_WINDOW_TYPE");
+    dock_atom = gdk_x11_get_xatom_by_name_for_display(
+        gdk_screen_get_display(screen), "_NET_WM_WINDOW_TYPE_DOCK");
+    desktop_type_atom = gdk_x11_get_xatom_by_name_for_display(
+        gdk_screen_get_display(screen), "_NET_WM_WINDOW_TYPE_DESKTOP");
+
+    gdk_error_trap_push();
+    if (XQueryTree(dpy, root_xid, &ret_root, &ret_parent, &children, &nchildren) && children)
+    {
+        for (i = 0; i < nchildren; i++)
+        {
+            XWindowAttributes wa;
+            XClassHint ch = { NULL, NULL };
+            Atom actual_type = None;
+            int actual_fmt = 0;
+            unsigned long nitems = 0, after = 0;
+            unsigned char* prop = NULL;
+            gboolean is_dock = FALSE, is_desktop = FALSE;
+            int overlap_l, overlap_r;
+
+            if (children[i] == self_xid)
+                continue;
+            if (!XGetWindowAttributes(dpy, children[i], &wa))
+                continue;
+            if (wa.map_state != IsViewable || wa.class != InputOutput)
+                continue;
+            if (wa.height <= 0 || wa.height > 80)
+                continue;
+
+            overlap_l = MAX(wa.x, mon_geom->x);
+            overlap_r = MIN(wa.x + wa.width, mon_geom->x + mon_geom->width);
+            if (overlap_r - overlap_l < (mon_geom->width * 3) / 4)
+                continue;
+
+            if (XGetWindowProperty(dpy, children[i], wm_type_atom, 0, 8, False, XA_ATOM,
+                                   &actual_type, &actual_fmt, &nitems, &after, &prop) == Success && prop)
+            {
+                if (actual_type == XA_ATOM && actual_fmt == 32)
+                {
+                    Atom* atoms = (Atom*)prop;
+                    unsigned long j;
+                    for (j = 0; j < nitems; j++)
+                    {
+                        if (atoms[j] == dock_atom)
+                            is_dock = TRUE;
+                        if (atoms[j] == desktop_type_atom)
+                            is_desktop = TRUE;
+                    }
+                }
+                XFree(prop);
+            }
+            if (is_desktop)
+                continue;
+
+            if (XGetClassHint(dpy, children[i], &ch))
+            {
+                gboolean skip = FALSE;
+                const char* cls = ch.res_class ? ch.res_class : "";
+                const char* nam = ch.res_name ? ch.res_name : "";
+                if (g_ascii_strncasecmp(cls, "conky", 5) == 0 ||
+                    g_ascii_strncasecmp(nam, "conky", 5) == 0 ||
+                    g_ascii_strcasecmp(cls, "pcmanfm") == 0 ||
+                    g_ascii_strcasecmp(nam, "pcmanfm") == 0 ||
+                    g_ascii_strcasecmp(cls, "dmenu") == 0 ||
+                    g_ascii_strcasecmp(nam, "dmenu") == 0)
+                    skip = TRUE;
+                if (ch.res_name)
+                    XFree(ch.res_name);
+                if (ch.res_class)
+                    XFree(ch.res_class);
+                if (skip)
+                    continue;
+            }
+
+            if (!is_dock && !wa.override_redirect)
+                continue;
+
+            if (wa.y >= mon_geom->y && wa.y < mon_geom->y + 80)
+            {
+                int inset = (wa.y + wa.height) - mon_geom->y + 4;
+                if (inset > top_inset)
+                    top_inset = inset;
+            }
+            else if (wa.y + wa.height <= mon_geom->y + mon_geom->height &&
+                     wa.y + wa.height > mon_geom->y + mon_geom->height - 80)
+            {
+                int inset = (mon_geom->y + mon_geom->height) - wa.y + 4;
+                if (inset > bot_inset)
+                    bot_inset = inset;
+            }
+        }
+        XFree(children);
+    }
+    gdk_error_trap_pop_ignored();
+
+    if (top_inset > 0 && desktop->working_area.y < top_inset &&
+        desktop->working_area.height > top_inset + 64)
+    {
+        int delta = top_inset - desktop->working_area.y;
+        desktop->working_area.y = top_inset;
+        desktop->working_area.height -= delta;
+    }
+    if (bot_inset > 0 && desktop->working_area.height > bot_inset + 64)
+    {
+        int cur_bot = mon_geom->height - (desktop->working_area.y + desktop->working_area.height);
+        if (cur_bot < bot_inset)
+            desktop->working_area.height -= (bot_inset - cur_bot);
+    }
+    return (top_inset > 0 || bot_inset > 0);
+}
+
 static void update_working_area(FmDesktop* desktop)
 {
     GdkScreen* screen = gtk_widget_get_screen((GtkWidget*)desktop);
@@ -2593,6 +3021,7 @@ static void update_working_area(FmDesktop* desktop)
     XFree(prop);
 _out:
 #endif
+    _adjust_workarea_for_unmanaged_bar(desktop, &geom);
     queue_layout_items(desktop);
     return;
 }
@@ -2617,6 +3046,30 @@ static GdkFilterReturn on_root_event(GdkXEvent *xevent, GdkEvent *event, gpointe
             }
         }
     }
+    else if (self->override_redirect &&
+             (evt->type == MapNotify || evt->type == ConfigureNotify))
+    {
+        Window target = (evt->type == MapNotify)
+            ? ((XMapEvent*)xevent)->window
+            : ((XConfigureEvent*)xevent)->window;
+        GdkWindow* self_win = gtk_widget_get_window(GTK_WIDGET(self));
+        Window self_xid = (self_win
+#if GTK_CHECK_VERSION(3, 0, 0)
+                           && GDK_IS_X11_WINDOW(self_win)
+#endif
+                          ) ? GDK_WINDOW_XID(self_win) : None;
+        if (self_xid != None && target != None && target != self_xid &&
+            self->restack_idle_id == 0)
+        {
+            Display* dpy = GDK_SCREEN_XDISPLAY(gtk_widget_get_screen(GTK_WIDGET(self)));
+            gboolean is_conky;
+            gdk_error_trap_push();
+            is_conky = _is_conky_window(dpy, target);
+            gdk_error_trap_pop_ignored();
+            if (is_conky)
+                self->restack_idle_id = g_idle_add(on_desktop_restack_idle, self);
+        }
+    }
     return GDK_FILTER_CONTINUE;
 }
 
@@ -2639,6 +3092,15 @@ static void on_screen_size_changed(GdkScreen* screen, FmDesktop* desktop)
     gtk_window_resize((GtkWindow*)desktop, geom.width, geom.height);
     /* bug #3614780: if monitor was moved desktop should be moved too */
     gtk_window_move((GtkWindow*)desktop, geom.x, geom.y);
+    if (desktop->override_redirect && gtk_widget_get_realized(GTK_WIDGET(desktop)))
+    {
+        GdkWindow* gdk_win = gtk_widget_get_window(GTK_WIDGET(desktop));
+        if (gdk_win)
+        {
+            gdk_window_move_resize(gdk_win, geom.x, geom.y, geom.width, geom.height);
+            _restack_desktop_above_conky(desktop);
+        }
+    }
     /* FIXME: check if new monitor was added! */
 }
 
@@ -3192,6 +3654,34 @@ static gboolean on_expose(GtkWidget* w, GdkEventExpose* evt)
     cairo_save(cr);
     gtk_cairo_transform_to_window(cr, w, gtk_widget_get_window(w));
     gdk_cairo_get_clip_rectangle(cr, &area);
+    if(self->conf.wallpaper_mode == FM_WP_TRANSPARENT)
+    {
+        cairo_save(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.0);
+        cairo_paint(cr);
+        cairo_restore(cr);
+    }
+    else if(_desktop_has_rgba_window(gtk_widget_get_window(w)))
+    {
+        cairo_save(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        if(self->active_bg)
+        {
+            cairo_pattern_t *pat = cairo_pattern_create_for_surface(self->active_bg);
+            if(self->conf.wallpaper_mode == FM_WP_TILE)
+                cairo_pattern_set_extend(pat, CAIRO_EXTEND_REPEAT);
+            cairo_set_source(cr, pat);
+            cairo_pattern_destroy(pat);
+        }
+        else
+            cairo_set_source_rgb(cr,
+                                 self->conf.desktop_bg.red / 65535.0,
+                                 self->conf.desktop_bg.green / 65535.0,
+                                 self->conf.desktop_bg.blue / 65535.0);
+        cairo_paint(cr);
+        cairo_restore(cr);
+    }
 #else
     if(G_UNLIKELY(! gtk_widget_get_visible (w) || ! gtk_widget_get_mapped (w)))
         return TRUE;
@@ -3289,7 +3779,13 @@ static void on_size_allocate(GtkWidget* w, GtkAllocation* alloc)
         /* bug #3614866: after monitor geometry was changed we need to redraw
            the background invalidating all the cache */
         _clear_bg_cache(self);
-        if(self->conf.wallpaper_mode != FM_WP_COLOR && self->conf.wallpaper_mode != FM_WP_TILE)
+        if(self->conf.wallpaper_mode != FM_WP_COLOR &&
+           self->conf.wallpaper_mode != FM_WP_TRANSPARENT &&
+           (self->conf.wallpaper_mode != FM_WP_TILE
+#if GTK_CHECK_VERSION(3, 0, 0)
+            || _desktop_has_rgba_window(gtk_widget_get_window(w))
+#endif
+           ))
             update_background(self, -1);
     }
 
@@ -4280,19 +4776,75 @@ static void on_direction_changed(GtkWidget* w, GtkTextDirection prev)
     queue_layout_items(self);
 }
 
+static gboolean on_desktop_recheck_bar(gpointer user_data)
+{
+    FmDesktop* self = FM_DESKTOP(user_data);
+    self->bar_recheck_id = 0;
+    if (self->override_redirect && gtk_widget_get_realized(GTK_WIDGET(self)))
+    {
+        GdkRectangle prev = self->working_area;
+        update_working_area(self);
+        if (prev.y != self->working_area.y || prev.height != self->working_area.height)
+            queue_layout_items(self);
+        _restack_desktop_above_conky(self);
+    }
+    return FALSE;
+}
+
+static void on_desktop_map(GtkWidget* w, gpointer user_data)
+{
+    FmDesktop* self = FM_DESKTOP(w);
+    (void)user_data;
+    if (self->override_redirect)
+    {
+        _restack_desktop_above_conky(self);
+        update_working_area(self);
+        if (self->working_area.y == 0 && self->bar_recheck_id == 0)
+            self->bar_recheck_id = g_timeout_add_seconds(1, on_desktop_recheck_bar, self);
+    }
+}
+
 static void on_realize(GtkWidget* w)
 {
     FmDesktop* self = (FmDesktop*)w;
     PangoFontDescription *font_desc;
     PangoContext* pc;
-#if GTK_CHECK_VERSION(3, 0, 0)
-    char *css_data;
-#endif
 
+#if GTK_CHECK_VERSION(3, 0, 0)
+    pcmanfm_enable_rgba_visual(w);
+#endif
     GTK_WIDGET_CLASS(fm_desktop_parent_class)->realize(w);
     gtk_window_set_skip_pager_hint(GTK_WINDOW(w), TRUE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(w), TRUE);
     gtk_window_set_resizable((GtkWindow*)w, FALSE);
+    {
+        GdkScreen* screen = gtk_widget_get_screen(w);
+        GdkWindow* gdk_win = gtk_widget_get_window(w);
+#if GTK_CHECK_VERSION(3, 0, 0)
+        if (screen && gdk_win && GDK_IS_X11_WINDOW(gdk_win))
+        {
+            GdkDisplay* gdpy = gdk_screen_get_display(screen);
+            Atom wm_type = gdk_x11_get_xatom_by_name_for_display(gdpy, "_NET_WM_WINDOW_TYPE");
+            Atom desktop_type = gdk_x11_get_xatom_by_name_for_display(gdpy, "_NET_WM_WINDOW_TYPE_DESKTOP");
+            XChangeProperty(GDK_WINDOW_XDISPLAY(gdk_win), GDK_WINDOW_XID(gdk_win),
+                            wm_type, XA_ATOM, 32, PropModeReplace,
+                            (unsigned char*)&desktop_type, 1);
+        }
+#endif
+        if (screen && gdk_win && !_wm_supports_desktop_window(screen))
+        {
+            GdkRectangle geom;
+            GdkWindow* root_win = gdk_screen_get_root_window(screen);
+            self->override_redirect = TRUE;
+            gdk_window_set_override_redirect(gdk_win, TRUE);
+            gdk_window_register_dnd(gdk_win);
+            if (root_win)
+                gdk_window_set_events(root_win, gdk_window_get_events(root_win) | GDK_SUBSTRUCTURE_MASK);
+            gdk_screen_get_monitor_geometry(screen, self->monitor, &geom);
+            gdk_window_move_resize(gdk_win, geom.x, geom.y, geom.width, geom.height);
+            _restack_desktop_above_conky(self);
+        }
+    }
 
     load_config(self);
     /* setup self->conf now if it wasn't loaded above */
@@ -4313,14 +4865,7 @@ static void on_realize(GtkWidget* w)
     pango_context_set_font_description(pc, font_desc);
     pango_font_description_free(font_desc);
 #if GTK_CHECK_VERSION(3, 0, 0)
-    css_data = g_strdup_printf("FmDesktop {\n"
-                                   "background-color: #%02x%02x%02x\n"
-                               "}",
-                               self->conf.desktop_bg.red/256,
-                               self->conf.desktop_bg.green/256,
-                               self->conf.desktop_bg.blue/256);
-    gtk_css_provider_load_from_data(self->css, css_data, -1, NULL);
-    g_free(css_data);
+    _desktop_update_css(self);
 #endif
     if (self->layout_pending)
         queue_layout_items(self);
@@ -4882,6 +5427,17 @@ static void fm_desktop_destroy(GtkObject *object)
         g_free(self->conf.folder);
     }
 
+    if(self->bar_recheck_id)
+    {
+        g_source_remove(self->bar_recheck_id);
+        self->bar_recheck_id = 0;
+    }
+    if(self->restack_idle_id)
+    {
+        g_source_remove(self->restack_idle_id);
+        self->restack_idle_id = 0;
+    }
+
     _clear_bg_cache(self);
 
     /* cancel any pending search timeout */
@@ -4945,8 +5501,14 @@ static GObject* fm_desktop_constructor(GType type, guint n_construct_properties,
     gdk_screen_get_monitor_geometry(screen, self->monitor, &geom);
     gtk_window_set_default_size((GtkWindow*)self, geom.width, geom.height);
     gtk_window_move(GTK_WINDOW(self), geom.x, geom.y);
+    gtk_window_set_decorated(GTK_WINDOW(self), FALSE);
+    gtk_window_set_role(GTK_WINDOW(self), "pcmanfm-desktop");
+#if GTK_CHECK_VERSION(3, 0, 0)
+    pcmanfm_enable_rgba_visual(GTK_WIDGET(self));
+#endif
     gtk_widget_set_app_paintable((GtkWidget*)self, TRUE);
     gtk_window_set_type_hint(GTK_WINDOW(self), GDK_WINDOW_TYPE_HINT_DESKTOP);
+    g_signal_connect_after(self, "map", G_CALLBACK(on_desktop_map), NULL);
     gtk_widget_add_events((GtkWidget*)self,
                         GDK_POINTER_MOTION_MASK |
                         GDK_BUTTON_PRESS_MASK |
@@ -5403,8 +5965,11 @@ static void on_wallpaper_mode_changed2(GtkComboBox *combo, GtkWidget *wallpaper_
 {
     /* update the box */
     if (wallpaper_box)
+    {
+        int mode = gtk_combo_box_get_active(combo);
         gtk_widget_set_sensitive(wallpaper_box,
-                                 gtk_combo_box_get_active(combo) != FM_WP_COLOR);
+                                 mode != FM_WP_COLOR && mode != FM_WP_TRANSPARENT);
+    }
 }
 
 static void on_bg_color_set(GtkColorButton *btn, FmDesktop *desktop)
@@ -5414,15 +5979,10 @@ static void on_bg_color_set(GtkColorButton *btn, FmDesktop *desktop)
     gtk_color_button_get_color(btn, &new_val);
     if (!gdk_color_equal(&desktop->conf.desktop_bg, &new_val))
     {
-#if GTK_CHECK_VERSION(3, 0, 0)
-        char *css_data = g_strdup_printf("FmDesktop {\n"
-                                             "background-color: #%02x%02x%02x\n"
-                                         "}", new_val.red/256, new_val.green/256,
-                                         new_val.blue/256);
-        gtk_css_provider_load_from_data(desktop->css, css_data, -1, NULL);
-        g_free(css_data);
-#endif
         desktop->conf.desktop_bg = new_val;
+#if GTK_CHECK_VERSION(3, 0, 0)
+        _desktop_update_css(desktop);
+#endif
         queue_config_save(desktop);
         update_background(desktop, 0);
     }
@@ -5706,7 +6266,8 @@ void fm_desktop_preference(GtkAction *act, FmDesktop *desktop)
                              "changed", G_CALLBACK(on_wallpaper_mode_changed2),
                              item);
             gtk_widget_set_sensitive(GTK_WIDGET(item),
-                                     desktop->conf.wallpaper_mode != FM_WP_COLOR);
+                                     desktop->conf.wallpaper_mode != FM_WP_COLOR &&
+                                     desktop->conf.wallpaper_mode != FM_WP_TRANSPARENT);
         }
         item = gtk_builder_get_object(builder, "desktop_bg");
         gtk_color_button_set_color(GTK_COLOR_BUTTON(item), &desktop->conf.desktop_bg);
@@ -5876,7 +6437,7 @@ void fm_desktop_manager_init(gint on_screen)
                                                      desktop->conf.desktop_sort_type);
 #endif
             gtk_widget_show_all(widget);
-            gdk_window_lower(gtk_widget_get_window(widget));
+            _restack_desktop_above_conky(desktop);
         }
     }
 

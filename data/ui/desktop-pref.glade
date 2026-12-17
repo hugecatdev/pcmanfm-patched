@@ -787,6 +787,10 @@
         <col id="0" translatable="yes">Stretch to fill the complete screen</col>
         <col id="1">6</col>
       </row>
+      <row>
+        <col id="0" translatable="yes">Transparent (keep existing wallpaper)</col>
+        <col id="1">7</col>
+      </row>
     </data>
   </object>
 </interface>

@@ -689,6 +689,7 @@ static void fm_app_config_init(FmAppConfig *cfg)
     cfg->desktop_section.desktop_sort_type = GTK_SORT_ASCENDING;
     cfg->desktop_section.desktop_sort_by = COL_FILE_MTIME;
 #endif
+    cfg->desktop_section.wallpaper_mode = FM_WP_TRANSPARENT;
     cfg->desktop_section.wallpaper_common = TRUE;
 #if FM_CHECK_VERSION(1, 2, 0)
     cfg->desktop_section.show_documents = FALSE;
@@ -1504,7 +1505,8 @@ static const _WPModeDesc _wp_modes[] = {
     { "center", FM_WP_CENTER },
     { "tile", FM_WP_TILE },
     { "crop", FM_WP_CROP },
-    { "screen", FM_WP_SCREEN }
+    { "screen", FM_WP_SCREEN },
+    { "transparent", FM_WP_TRANSPARENT }
 };
 
 FmWallpaperMode fm_app_wallpaper_get_mode_by_name(const char *name)

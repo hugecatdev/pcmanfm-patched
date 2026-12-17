@@ -76,6 +76,9 @@ struct _FmDesktop
     gboolean forward_pending : 1;
     gboolean dragging : 1;
     gboolean layout_pending : 1;
+    gboolean override_redirect : 1;
+    guint bar_recheck_id;
+    guint restack_idle_id;
     guint idle_layout;
     FmDndSrc* dnd_src;
     FmDndDest* dnd_dest;
@@ -86,6 +89,7 @@ struct _FmDesktop
     gint monitor;
     FmBackgroundCache *cache;
 #if GTK_CHECK_VERSION(3, 0, 0)
+    cairo_surface_t *active_bg; /* non-owning pointer into cache->bg */
     GtkCssProvider *css;
 #endif
     /* interactive search subwindow */
