@@ -63,6 +63,9 @@ struct _FmMainWin
     GtkWidget* history_menu;
     GtkMenu* popup;
     /* <private> */
+    GtkLabel* vol_label;
+    GtkWidget* vol_bar;
+    double vol_frac;
     FmNavHistory* nav_history;
     guint statusbar_ctx;
     guint statusbar_ctx2;

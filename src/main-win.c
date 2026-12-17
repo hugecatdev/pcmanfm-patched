@@ -51,6 +51,9 @@ static void fm_main_win_finalize(GObject *object);
 G_DEFINE_TYPE(FmMainWin, fm_main_win, GTK_TYPE_WINDOW);
 
 static void update_statusbar(FmMainWin* win);
+#if GTK_CHECK_VERSION(3, 0, 0)
+static gboolean on_vol_bar_draw(GtkWidget* widget, cairo_t* cr, FmMainWin* win);
+#endif
 
 static gboolean on_focus_in(GtkWidget* w, GdkEventFocus* evt);
 static gboolean on_key_press_event(GtkWidget* w, GdkEventKey* evt);
@@ -1098,7 +1101,27 @@ static void fm_main_win_init(FmMainWin *win)
     win->vol_status = (GtkFrame*)gtk_frame_new(NULL);
     gtk_frame_set_shadow_type(win->vol_status, shadow_type);
     gtk_box_pack_start(GTK_BOX(win->statusbar), GTK_WIDGET(win->vol_status), FALSE, TRUE, 0);
-    gtk_container_add(GTK_CONTAINER(win->vol_status), gtk_label_new(NULL));
+    {
+        GtkWidget* vol_box = gtk_hbox_new(FALSE, 8);
+        win->vol_label = GTK_LABEL(gtk_label_new(NULL));
+        win->vol_frac = 0.0;
+#if GTK_CHECK_VERSION(3, 0, 0)
+        win->vol_bar = gtk_drawing_area_new();
+        gtk_widget_set_name(win->vol_bar, "pcmanfm-vol-bar");
+        gtk_widget_set_size_request(win->vol_bar, 100, 10);
+        gtk_widget_set_margin_start(vol_box, 6);
+        gtk_widget_set_margin_end(vol_box, 6);
+        gtk_widget_set_valign(win->vol_bar, GTK_ALIGN_CENTER);
+        g_signal_connect(win->vol_bar, "draw", G_CALLBACK(on_vol_bar_draw), win);
+#else
+        win->vol_bar = gtk_progress_bar_new();
+        gtk_widget_set_size_request(win->vol_bar, 100, 10);
+#endif
+        gtk_box_pack_start(GTK_BOX(vol_box), GTK_WIDGET(win->vol_label), FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(vol_box), win->vol_bar, FALSE, FALSE, 0);
+        gtk_container_add(GTK_CONTAINER(win->vol_status), vol_box);
+        gtk_widget_show_all(vol_box);
+    }
 
     gtk_box_pack_start( vbox, GTK_WIDGET(win->statusbar), FALSE, TRUE, 0 );
     win->statusbar_ctx = gtk_statusbar_get_context_id(win->statusbar, "status");
@@ -1724,6 +1747,146 @@ static gboolean on_tab_label_button_pressed(GtkWidget* tab_label, GdkEventButton
     return FALSE;
 }
 
+#if GTK_CHECK_VERSION(3, 0, 0)
+static void cairo_rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r)
+{
+    if(r > h * 0.5)
+        r = h * 0.5;
+    if(r > w * 0.5)
+        r = w * 0.5;
+    if(r < 0.0)
+        r = 0.0;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -G_PI_2, 0.0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0.0, G_PI_2);
+    cairo_arc(cr, x + r, y + h - r, r, G_PI_2, G_PI);
+    cairo_arc(cr, x + r, y + r, r, G_PI, G_PI + G_PI_2);
+    cairo_close_path(cr);
+}
+
+static gboolean on_vol_bar_draw(GtkWidget* widget, cairo_t* cr, FmMainWin* win)
+{
+    int w = gtk_widget_get_allocated_width(widget);
+    int h = gtk_widget_get_allocated_height(widget);
+    double r;
+    double frac = CLAMP(win->vol_frac, 0.0, 1.0);
+    GdkRGBA fg = { 0.9, 0.9, 0.9, 1.0 };
+    GdkRGBA bg = { 0.1, 0.1, 0.1, 1.0 };
+    GdkRGBA fill = { 0.32, 0.58, 0.89, 0.95 };
+    GtkStyleContext* ctx = gtk_widget_get_style_context(widget);
+    GtkStateFlags state = gtk_widget_get_state_flags(widget);
+    double bg_lum = 0.5;
+
+    if(w <= 2 || h <= 2)
+        return FALSE;
+
+    r = h * 0.5;
+    gtk_style_context_get_color(ctx, state, &fg);
+    if(gtk_style_context_lookup_color(ctx, "theme_bg_color", &bg))
+        bg_lum = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue;
+
+    /* Trough: borderless pill drawn directly in Cairo so gtk.css transparency cannot hide it. */
+    cairo_rounded_rect(cr, 0.0, 0.0, w, h, r);
+    cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.24);
+    cairo_fill(cr);
+
+    if(frac > 0.0)
+    {
+        double fill_w = w * frac;
+        if(fill_w < 4.0)
+            fill_w = 4.0;
+
+        if(frac >= 0.90)
+        {
+            fill.red = 0.88; fill.green = 0.32; fill.blue = 0.32; fill.alpha = 0.95;
+        }
+        else if(frac >= 0.75)
+        {
+            fill.red = 0.90; fill.green = 0.64; fill.blue = 0.24; fill.alpha = 0.95;
+        }
+        else
+        {
+            GdkRGBA accent;
+            if(gtk_style_context_lookup_color(ctx, "theme_selected_bg_color", &accent) &&
+               accent.alpha >= 0.3)
+            {
+                double acc_lum = 0.2126 * accent.red + 0.7152 * accent.green + 0.0722 * accent.blue;
+                double cmax = MAX(accent.red, MAX(accent.green, accent.blue));
+                double cmin = MIN(accent.red, MIN(accent.green, accent.blue));
+                if((cmax - cmin) >= 0.15 || ABS(acc_lum - bg_lum) >= 0.25)
+                {
+                    fill = accent;
+                    fill.alpha = 0.95;
+                }
+            }
+        }
+
+        cairo_save(cr);
+        cairo_rounded_rect(cr, 0.0, 0.0, w, h, r);
+        cairo_clip(cr);
+        cairo_set_source_rgba(cr, fill.red, fill.green, fill.blue, fill.alpha);
+        cairo_rounded_rect(cr, 0.0, 0.0, fill_w, h, r);
+        cairo_fill(cr);
+        cairo_restore(cr);
+    }
+
+    return FALSE;
+}
+#endif
+
+static void update_vol_status(FmMainWin* win, FmTabPage* page, const char* text)
+{
+    FmFolder* folder;
+    guint64 total = 0, free_space = 0;
+
+    if(!text)
+    {
+        gtk_widget_hide(GTK_WIDGET(win->vol_status));
+        return;
+    }
+
+    folder = page ? fm_tab_page_get_folder(page) : NULL;
+    if(folder && fm_folder_get_filesystem_info(folder, &total, &free_space) && total > 0)
+    {
+        guint64 used = (total > free_space) ? (total - free_space) : 0;
+        double frac = CLAMP((double)used / (double)total, 0.0, 1.0);
+        char free_str[64];
+        char used_str[64];
+        char total_str[64];
+        char* label_text;
+        char* tooltip_text;
+
+        fm_file_size_to_str(free_str, sizeof(free_str), free_space, fm_config->si_unit);
+        fm_file_size_to_str(used_str, sizeof(used_str), used, fm_config->si_unit);
+        fm_file_size_to_str(total_str, sizeof(total_str), total, fm_config->si_unit);
+
+        label_text = g_strdup_printf("%s / %s", free_str, total_str);
+        gtk_label_set_text(win->vol_label, label_text);
+        g_free(label_text);
+
+        tooltip_text = g_strdup_printf("%s\n%s / %s (%.1f%%)",
+                                       text, used_str, total_str, frac * 100.0);
+        gtk_widget_set_tooltip_text(GTK_WIDGET(win->vol_status), tooltip_text);
+        g_free(tooltip_text);
+
+        win->vol_frac = frac;
+#if GTK_CHECK_VERSION(3, 0, 0)
+        gtk_widget_queue_draw(win->vol_bar);
+#else
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(win->vol_bar), frac);
+#endif
+        gtk_widget_show(win->vol_bar);
+    }
+    else
+    {
+        gtk_label_set_text(win->vol_label, text);
+        gtk_widget_set_tooltip_text(GTK_WIDGET(win->vol_status), NULL);
+        gtk_widget_hide(win->vol_bar);
+    }
+
+    gtk_widget_show(GTK_WIDGET(win->vol_status));
+}
+
 static void update_statusbar(FmMainWin* win)
 {
     FmTabPage* page = win->current_page;
@@ -1741,14 +1904,7 @@ static void update_statusbar(FmMainWin* win)
         gtk_statusbar_push(win->statusbar, win->statusbar_ctx2, text);
 
     text = fm_tab_page_get_status_text(page, FM_STATUS_TEXT_FS_INFO);
-    if(text)
-    {
-        GtkLabel* label = GTK_LABEL(gtk_bin_get_child(GTK_BIN(win->vol_status)));
-        gtk_label_set_text(label, text);
-        gtk_widget_show(GTK_WIDGET(win->vol_status));
-    }
-    else
-        gtk_widget_hide(GTK_WIDGET(win->vol_status));
+    update_vol_status(win, page, text);
 }
 
 gint fm_main_win_add_tab(FmMainWin* win, FmPath* path)
@@ -2222,14 +2378,7 @@ static void on_tab_page_status_text(FmTabPage* page, guint type, const char* sta
             gtk_statusbar_push(win->statusbar, win->statusbar_ctx2, status_text);
         break;
     case FM_STATUS_TEXT_FS_INFO:
-        if(status_text)
-        {
-            GtkLabel* label = GTK_LABEL(gtk_bin_get_child(GTK_BIN(win->vol_status)));
-            gtk_label_set_text(label, status_text);
-            gtk_widget_show(GTK_WIDGET(win->vol_status));
-        }
-        else
-            gtk_widget_hide(GTK_WIDGET(win->vol_status));
+        update_vol_status(win, page, status_text);
         break;
     }
 }
