@@ -145,6 +145,7 @@ static void on_open_folder_in_terminal(GtkAction* act, gpointer user_data);
 
 static void on_fix_pos(GtkToggleAction* act, gpointer user_data);
 static void on_snap_to_grid(GtkAction* act, gpointer user_data);
+static void on_auto_snap_toggled(GtkToggleAction* act, gpointer user_data);
 
 #if FM_CHECK_VERSION(1, 2, 0)
 static void on_disable(GtkAction* act, gpointer user_data);
@@ -521,6 +522,7 @@ static void copy_desktop_config(FmDesktopConfig *dst, FmDesktopConfig *src)
     dst->wallpapers_configured = src->wallpapers_configured;
     dst->wallpaper_common = src->wallpaper_common;
     dst->show_wm_menu = src->show_wm_menu;
+    dst->snap_to_grid = src->snap_to_grid;
     dst->configured = TRUE;
     dst->changed = FALSE;
     dst->desktop_bg = src->desktop_bg;
@@ -3157,6 +3159,10 @@ static void fm_desktop_update_popup(FmFolderView* fv, GtkWindow* window,
     gtk_action_group_set_translation_domain(act_grp, NULL);
     gtk_action_group_add_actions(act_grp, desktop_actions,
                                  G_N_ELEMENTS(desktop_actions), window);
+    gtk_action_group_add_toggle_actions(act_grp, desktop_toggle_actions,
+                                        G_N_ELEMENTS(desktop_toggle_actions), window);
+    act = gtk_action_group_get_action(act_grp, "AutoSnap");
+    gtk_toggle_action_set_active(GTK_TOGGLE_ACTION(act), FM_DESKTOP(window)->conf.snap_to_grid);
     gtk_ui_manager_add_ui_from_string(ui, desktop_menu_xml, -1, NULL);
 }
 
@@ -3332,36 +3338,136 @@ static inline double _round(double x)
     return (x > 0.0) ? floor(x + 0.5) : ceil(x - 0.5);
 }
 
+static gboolean _is_grid_cell_occupied(FmDesktop* desktop, FmDesktopItem* self_item,
+                                       int cx, int cy, GList* skip_list)
+{
+    GdkRectangle cell;
+    GList* l;
+
+    cell.x = cx;
+    cell.y = cy;
+    cell.width = MAX(desktop->cell_w, self_item->area.width);
+    cell.height = MAX(desktop->cell_h, self_item->area.height);
+
+    for (l = desktop->fixed_items; l; l = l->next)
+    {
+        FmDesktopItem* other = (FmDesktopItem*)l->data;
+        GdkRectangle orect;
+        if (other == self_item || (skip_list && g_list_find(skip_list, other)))
+            continue;
+        orect.x = other->area.x;
+        orect.y = other->area.y;
+        orect.width = MAX(desktop->cell_w, other->area.width);
+        orect.height = MAX(desktop->cell_h, other->area.height);
+        if (gdk_rectangle_intersect(&cell, &orect, NULL))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void _snap_items_to_grid(FmDesktop* desktop, GList* items,
+                                int offset_x, int offset_y, gboolean only_fixed)
+{
+    GList* l;
+    int origin_x, origin_y, dir;
+    int max_cols, max_rows;
+    GtkTextDirection direction;
+
+    if (!items || desktop->cell_w <= 0 || desktop->cell_h <= 0)
+        return;
+
+    direction = gtk_widget_get_direction(GTK_WIDGET(desktop));
+    origin_y = desktop->working_area.y + desktop->ymargin;
+    if (direction != GTK_TEXT_DIR_RTL) /* LTR or NONE */
+    {
+        origin_x = desktop->working_area.x + desktop->xmargin;
+        dir = 1;
+    }
+    else /* RTL */
+    {
+        origin_x = desktop->working_area.x + desktop->working_area.width - desktop->xmargin - desktop->cell_w;
+        dir = -1;
+    }
+
+    max_cols = MAX(1, (desktop->working_area.width - desktop->xmargin * 2) / desktop->cell_w);
+    max_rows = MAX(1, (desktop->working_area.height - desktop->ymargin * 2) / desktop->cell_h);
+
+    for (l = items; l; l = l->next)
+    {
+        FmDesktopItem* item = (FmDesktopItem*)l->data;
+        int want_x, want_y, tc, tr, best_x, best_y;
+
+        if (only_fixed && !item->fixed_pos)
+            continue;
+
+        want_x = item->area.x + offset_x;
+        want_y = item->area.y + offset_y;
+        tc = (int)_round((double)((want_x - origin_x) * dir) / desktop->cell_w);
+        tr = (int)_round((double)(want_y - origin_y) / desktop->cell_h);
+        tc = CLAMP(tc, 0, max_cols - 1);
+        tr = CLAMP(tr, 0, max_rows - 1);
+
+        best_x = origin_x + dir * tc * desktop->cell_w;
+        best_y = origin_y + tr * desktop->cell_h;
+
+        if (_is_grid_cell_occupied(desktop, item, best_x, best_y, l->next))
+        {
+            gint64 best_dist = G_MAXINT64;
+            int r, c;
+            for (r = 0; r < max_rows; r++)
+            {
+                int cy = origin_y + r * desktop->cell_h;
+                gint64 dr = (gint64)(r - tr);
+                for (c = 0; c < max_cols; c++)
+                {
+                    gint64 dc = (gint64)(c - tc);
+                    gint64 dist = dc * dc + dr * dr;
+                    int cx;
+                    if (dist >= best_dist)
+                        continue;
+                    cx = origin_x + dir * c * desktop->cell_w;
+                    if (!_is_grid_cell_occupied(desktop, item, cx, cy, l->next))
+                    {
+                        best_dist = dist;
+                        best_x = cx;
+                        best_y = cy;
+                    }
+                }
+            }
+        }
+        move_item(desktop, item, best_x, best_y, FALSE);
+    }
+}
+
 static void on_snap_to_grid(GtkAction* act, gpointer user_data)
 {
     FmDesktop* desktop = FM_DESKTOP(user_data);
-    FmDesktopItem* item;
     GList* items = get_selected_items(desktop, NULL);
-    GList* l;
-    int x, y;
-    GtkTextDirection direction = gtk_widget_get_direction(GTK_WIDGET(desktop));
 
-    y = desktop->working_area.y + desktop->ymargin;
-    //bottom = desktop->working_area.y + desktop->working_area.height - desktop->ymargin - desktop->cell_h;
-
-    if(direction != GTK_TEXT_DIR_RTL) /* LTR or NONE */
-        x = desktop->working_area.x + desktop->xmargin;
-    else /* RTL */
-        x = desktop->working_area.x + desktop->working_area.width - desktop->xmargin - desktop->cell_w;
-
-    for(l = items; l; l = l->next)
-    {
-        int new_x, new_y;
-        item = (FmDesktopItem*)l->data;
-        if(!item->fixed_pos)
-            continue;
-        new_x = x + _round((double)(item->area.x - x) / desktop->cell_w) * desktop->cell_w;
-        new_y = y + _round((double)(item->area.y - y) / desktop->cell_h) * desktop->cell_h;
-        move_item(desktop, item, new_x, new_y, FALSE);
-    }
+    _snap_items_to_grid(desktop, items, 0, 0, TRUE);
     g_list_free(items);
 
+    queue_config_save(desktop);
     queue_layout_items(desktop);
+}
+
+static void on_auto_snap_toggled(GtkToggleAction* act, gpointer user_data)
+{
+    FmDesktop* desktop = FM_DESKTOP(user_data);
+    gboolean active = gtk_toggle_action_get_active(act);
+
+    if (desktop->conf.snap_to_grid == active)
+        return;
+
+    desktop->conf.snap_to_grid = active;
+    if (active && desktop->fixed_items)
+    {
+        GList* copy = g_list_copy(desktop->fixed_items);
+        _snap_items_to_grid(desktop, copy, 0, 0, TRUE);
+        g_list_free(copy);
+        queue_layout_items(desktop);
+    }
+    queue_config_save(desktop);
 }
 
 
@@ -5138,10 +5244,15 @@ static void _apply_desktop_item_move(FmDesktop* desktop, int x, int y)
     items = get_selected_items(desktop, NULL);
     offset_x = x - desktop->drag_start_x;
     offset_y = y - desktop->drag_start_y;
-    for(l = items; l; l = l->next)
+    if (desktop->conf.snap_to_grid && desktop->cell_w > 0 && desktop->cell_h > 0)
+        _snap_items_to_grid(desktop, items, offset_x, offset_y, FALSE);
+    else
     {
-        FmDesktopItem* item = (FmDesktopItem*)l->data;
-        move_item(desktop, item, item->area.x + offset_x, item->area.y + offset_y, FALSE);
+        for(l = items; l; l = l->next)
+        {
+            FmDesktopItem* item = (FmDesktopItem*)l->data;
+            move_item(desktop, item, item->area.x + offset_x, item->area.y + offset_y, FALSE);
+        }
     }
     g_list_free(items);
 

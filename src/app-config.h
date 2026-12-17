@@ -82,6 +82,7 @@ typedef struct
     char* desktop_font;
     char *folder; /* NULL if default, empty if no icons, else path */
     gboolean show_wm_menu;
+    gboolean snap_to_grid;
 #if FM_CHECK_VERSION(1, 0, 2)
     FmSortMode desktop_sort_type;
     FmFolderModelCol desktop_sort_by;

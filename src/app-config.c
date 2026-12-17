@@ -691,6 +691,7 @@ static void fm_app_config_init(FmAppConfig *cfg)
 #endif
     cfg->desktop_section.wallpaper_mode = FM_WP_TRANSPARENT;
     cfg->desktop_section.wallpaper_common = TRUE;
+    cfg->desktop_section.snap_to_grid = TRUE;
 #if FM_CHECK_VERSION(1, 2, 0)
     cfg->desktop_section.show_documents = FALSE;
     cfg->desktop_section.show_trash = TRUE;
@@ -740,6 +741,7 @@ void fm_app_config_load_desktop_config(GKeyFile *kf, const char *group, FmDeskto
     cfg->desktop_sort_by = COL_FILE_MTIME;
 #endif
     cfg->wallpaper_common = TRUE;
+    cfg->snap_to_grid = TRUE;
 #if FM_CHECK_VERSION(1, 2, 0)
     cfg->show_trash = TRUE;
 #endif
@@ -820,6 +822,7 @@ void fm_app_config_load_desktop_config(GKeyFile *kf, const char *group, FmDeskto
     cfg->folder = g_key_file_get_string(kf, group, "folder", NULL);
 
     fm_key_file_get_bool(kf, group, "show_wm_menu", &cfg->show_wm_menu);
+    fm_key_file_get_bool(kf, group, "snap_to_grid", &cfg->snap_to_grid);
     _parse_sort(kf, group, &cfg->desktop_sort_type, &cfg->desktop_sort_by);
 #if FM_CHECK_VERSION(1, 2, 0)
     fm_key_file_get_bool(kf, group, "show_documents", &cfg->show_documents);
@@ -1249,6 +1252,7 @@ void fm_app_config_save_desktop_config(GString *buf, const char *group, FmDeskto
     if(cfg->folder)
         g_string_append_printf(buf, "folder=%s\n", cfg->folder);
     g_string_append_printf(buf, "show_wm_menu=%d\n", cfg->show_wm_menu);
+    g_string_append_printf(buf, "snap_to_grid=%d\n", cfg->snap_to_grid);
     _save_sort(buf, cfg->desktop_sort_type, cfg->desktop_sort_by);
 #if FM_CHECK_VERSION(1, 2, 0)
     g_string_append_printf(buf, "show_documents=%d\n", cfg->show_documents);

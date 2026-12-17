@@ -26,6 +26,7 @@
 static const char desktop_menu_xml[]=
 "<popup>"
   "<placeholder name='CustomCommonOps'>"
+    "<menuitem action='AutoSnap'/>"
     "<menuitem action='DeskPref'/>"
   "</placeholder>"
 "</popup>";
@@ -33,6 +34,11 @@ static const char desktop_menu_xml[]=
 static const GtkActionEntry desktop_actions[]=
 {
     {"DeskPref", GTK_STOCK_PROPERTIES, N_("Desktop Preferences"), "", NULL, G_CALLBACK(fm_desktop_preference)}
+};
+
+static GtkToggleActionEntry desktop_toggle_actions[]=
+{
+    {"AutoSnap", NULL, N_("Snap Icons to _Grid"), NULL, NULL, G_CALLBACK(on_auto_snap_toggled), TRUE}
 };
 
 /* FmFileMenu extension for single folder */
